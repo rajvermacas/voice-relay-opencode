@@ -166,7 +166,9 @@ def _page_routes(app: FastAPI, voice: Voice | None, opener: Opener | None) -> No
         if opener is None:
             raise HTTPException(503, "this server opens no browser")
         try:
-            opened = opener.open(_text(await _body(request), "page"), connected=voice is not None and voice.connected)
+            body = await _body(request)
+            connected = voice is not None and voice.connected
+            opened = opener.open(_text(body, "page"), connected=connected, force=body.get("force") is True)
         except ValueError as error:
             raise HTTPException(400, str(error)) from None
         return {"opened": opened}

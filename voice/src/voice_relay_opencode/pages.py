@@ -36,12 +36,13 @@ class Opener:
         self.base, self.token, self.browser = base, token, browser
         self.opened: dict[str, float] = {}
 
-    def open(self, page: str, *, connected: bool = False) -> bool:
+    def open(self, page: str, *, connected: bool = False, force: bool = False) -> bool:
+        """Opens the page; force is a click on the menu-bar icon, which always opens it."""
         if page not in PAGES:
             msg = f"page: expected one of {', '.join(PAGES)}"
             raise ValueError(msg)
         recent = time.monotonic() - self.opened.get(page, -REOPEN_SECONDS) < REOPEN_SECONDS
-        if page == "voice" and (connected or recent):
+        if page == "voice" and (connected or recent) and not force:
             return False
         self.opened[page] = time.monotonic()
         self.browser(f"{self.base}/{page}#{self.token}")

@@ -1,13 +1,17 @@
-"""voice-relay-opencode serve | start: run the voice server, in the foreground or as a background process."""
+"""voice-relay-opencode serve | start | tray: run the voice server in the foreground or the background, or its
+menu-bar icon."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import subprocess
 import sys
 import time
 import urllib.request
+from collections.abc import Iterator
 
 import uvicorn
 
@@ -25,7 +29,13 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("serve", help="run the voice server in the foreground")
     commands.add_parser("start", help="start the voice server in the background unless it already runs")
-    return serve() if parser.parse_args(argv).command == "serve" else start()
+    commands.add_parser("tray", help="show the menu-bar icon of a running voice server (macOS)")
+    chosen = parser.parse_args(argv).command
+    if chosen == "tray":
+        from voice_relay_opencode.tray import run  # noqa: PLC0415 - AppKit loads only for the icon
+
+        return run()
+    return serve() if chosen == "serve" else start()
 
 
 def serve() -> int:
@@ -41,8 +51,24 @@ def serve() -> int:
     secret = token()
     opener = Opener(f"http://127.0.0.1:{PORT}", secret)
     config.app = create_app(bridge, secret, quit=stop, voice=voice, launcher=launcher, opener=opener)
-    server.run()
+    with tray():
+        server.run()
     return 0
+
+
+@contextlib.contextmanager
+def tray() -> Iterator[None]:
+    """Runs the menu-bar icon next to the server on macOS, unless VOICE_RELAY_OPENCODE_TRAY=off."""
+    if sys.platform != "darwin" or os.environ.get("VOICE_RELAY_OPENCODE_TRAY") == "off":
+        yield
+        return
+    icon = subprocess.Popen([sys.executable, "-m", "voice_relay_opencode.cli", "tray"], stdin=subprocess.DEVNULL)
+    try:
+        yield
+    finally:
+        icon.terminate()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            icon.wait(timeout=5)
 
 
 def start() -> int:
