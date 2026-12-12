@@ -1,0 +1,29 @@
+{
+  "name": "voice-relay",
+  "version": "0.1.0",
+  "description": "Talk to Claude Code by voice. A voice agent relays your tasks to your Claude Code sessions and speaks each answer.",
+  "author": {
+    "name": "Softcery"
+  },
+  "homepage": "https://github.com/softcery/claude-code-voice-relay",
+  "repository": "https://github.com/softcery/claude-code-voice-relay",
+  "license": "MIT",
+  "userConfig": {
+    "port": {
+      "type": "number",
+      "title": "Port",
+      "description": "The local port of the voice server. Pick the services and keys with /voice-relay settings.",
+      "default": 7860,
+      "min": 1024,
+      "max": 65535
+    }
+  },
+  "keywords": [
+    "voice",
+    "voice-agent",
+    "speech",
+    "pipecat",
+    "hands-free",
+    "sessions"
+  ]
+}

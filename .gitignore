@@ -1,2 +1,9 @@
-node_modules/
+*.pyc
 .DS_Store
+.claude-plugin/types/
+.pytest_cache/
+.ruff_cache/
+.venv/
+__pycache__/
+node_modules/
+tsconfig.json

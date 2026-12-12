@@ -1,0 +1,14 @@
+{
+  "name": "softcery",
+  "owner": {
+    "name": "Softcery"
+  },
+  "plugins": [
+    {
+      "name": "voice-relay",
+      "source": "./",
+      "description": "Talk to Claude Code by voice."
+    }
+  ],
+  "description": "Claude Code plugins by Softcery."
+}
