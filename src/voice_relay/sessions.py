@@ -1,4 +1,4 @@
-"""The linked Claude Code sessions: one command queue each, found by a spoken name."""
+"""The linked Claude Code and OpenCode sessions: one command queue each, found by a spoken name."""
 
 from __future__ import annotations
 
@@ -14,6 +14,12 @@ CONTEXT = "context"
 LIVE_SECONDS = 5.0
 STALE_SECONDS = 90.0  # longer than a long-poll, so only a gone session goes stale
 HOLD_SECONDS = 300.0  # time for a new terminal to open and its session to link
+CLAIM_SECONDS = (
+    600.0  # an OpenCode session opened without a task claims its link at its first prompt
+)
+CLAUDE = "Claude Code"
+OPENCODE = "OpenCode"
+AGENTS = {"claude": CLAUDE, "opencode": OPENCODE}
 
 Command = dict[str, str]
 
@@ -22,6 +28,7 @@ Command = dict[str, str]
 class Session:
     name: str
     folder: str = ""
+    agent: str = CLAUDE
     commands: asyncio.Queue[Command] = field(default_factory=asyncio.Queue)
     polls: int = 0
     polled: float = field(default_factory=time.monotonic)
@@ -62,11 +69,14 @@ class Session:
 
 
 class Sessions:
-    """By Claude Code session id. A task held for a folder goes to the next session from it."""
+    """By session id. A task held for a folder goes to the next Claude Code session from it. An
+    OpenCode session opened by voice claims its link: by its id when it is new, by its folder when
+    it continues the last conversation, since OpenCode picks that one."""
 
     def __init__(self) -> None:
         self._by_id: dict[str, Session] = {}
         self._held: dict[str, tuple[str, float]] = {}
+        self._claims: dict[str, tuple[bool, float]] = {}
 
     def __contains__(self, session_id: str) -> bool:
         return session_id in self._by_id
@@ -74,12 +84,14 @@ class Sessions:
     def __getitem__(self, session_id: str) -> Session:
         return self._by_id[session_id]
 
-    def link(self, session_id: str, name: str, folder: str) -> tuple[Session, bool]:
+    def link(
+        self, session_id: str, name: str, folder: str, agent: str = CLAUDE
+    ) -> tuple[Session, bool]:
         session = self._by_id.get(session_id)
         if session is not None:
             session.polled = time.monotonic()
             return session, False
-        session = Session(name=self._unique(" ".join(name.split())[:40] or "session"))
+        session = Session(name=self._unique(" ".join(name.split())[:40] or "session"), agent=agent)
         session.folder = str(Path(folder).resolve()) if folder else ""
         self._by_id[session_id] = session
         return session, True
@@ -90,10 +102,27 @@ class Sessions:
     def hold(self, folder: Path, task: str) -> None:
         self._held[str(folder.resolve())] = (task, time.monotonic())
 
+    def expect(self, key: str, *, task: bool) -> None:
+        """Waits for the OpenCode session opened by voice: key is its id, or its folder on
+        resume."""
+        self._claims[key] = (task, time.monotonic())
+
+    def claim(self, session_id: str, folder: str) -> bool | None:
+        """None when no voice open waits for this session, else whether it starts with a task."""
+        now = time.monotonic()
+        self._claims = {k: v for k, v in self._claims.items() if now - v[1] < CLAIM_SECONDS}
+        real = str(Path(folder).resolve()) if folder else ""
+        for key in (session_id, real):
+            if key and key in self._claims:
+                return self._claims.pop(key)[0]
+        return None
+
     def release(self, session: Session) -> None:
         """Sends the task held for the session's folder, unless it waited past HOLD_SECONDS:
         a session the operator opens by hand an hour later must not run it."""
-        held = self._held.pop(session.folder, None) if session.folder else None
+        if session.agent != CLAUDE or not session.folder:
+            return
+        held = self._held.pop(session.folder, None)
         if held is not None and time.monotonic() - held[1] < HOLD_SECONDS:
             session.running = True
             session.send(TASK, held[0])
@@ -118,7 +147,10 @@ class Sessions:
         live = self.live()
         names = ", ".join(session.name for session in live)
         if not live:
-            return "no Claude Code session polls the bridge. Tell the operator to run /voice-relay."
+            return (
+                "no Claude Code or OpenCode session polls the bridge. "
+                "Tell the operator to run /voice-relay."
+            )
         if not name.strip():
             if len(live) == 1:
                 return live[0]

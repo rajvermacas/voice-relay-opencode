@@ -1,15 +1,18 @@
-"""A new terminal running Claude Code in a project folder found by its spoken name.
-VOICE_RELAY_LINK tells the mod in it to link."""
+"""A new terminal running Claude Code or OpenCode in a project folder found by its spoken name.
+VOICE_RELAY_LINK tells the Claude Code mod in it to link; an OpenCode session claims its link."""
 
 from __future__ import annotations
 
 import json
 import os
+import secrets
 import shlex
 import shutil
 import stat
+import string
 import subprocess
 import sys
+import time
 import uuid
 from collections.abc import Iterable
 from pathlib import Path
@@ -18,6 +21,7 @@ from .sessions import key
 from .settings import CONFIG_DIR
 
 LINK = "VOICE_RELAY_LINK"
+BASE62 = string.digits + string.ascii_letters
 LISTED = 20
 LINUX_TERMINALS = (
     ("x-terminal-emulator", "-e"), ("gnome-terminal", "--"), ("konsole", "-e"),
@@ -49,8 +53,27 @@ def open_claude(folder: Path, *, resume: bool = False, terminal: str = "") -> No
     """Starts Claude Code, with its last conversation in the folder when resume is set. The
     terminal is a command that runs its last argument with sh -c, for example `kitty`; empty
     means the system terminal. Raises OSError when no terminal starts."""
-    claude = "claude --continue" if resume else "claude"
-    command = f"cd {shlex.quote(str(folder))} && {LINK}=1 exec {claude}"
+    _launch(folder, "claude --continue" if resume else "claude", "Claude Code", terminal)
+
+
+def open_opencode(folder: Path, session_id: str, *, prompt: str = "", terminal: str = "") -> None:
+    """Starts OpenCode in the folder: in the new session session_id, or with its last conversation
+    when session_id is empty. OpenCode creates the session at its first prompt, so a prompt given
+    here starts it right away. Raises OSError when no terminal starts."""
+    target = ["--session", session_id] if session_id else ["--continue"]
+    asked = ["--prompt", prompt] if prompt else []
+    _launch(folder, shlex.join(["opencode", *target, *asked]), "OpenCode", terminal)
+
+
+def new_opencode_id() -> str:
+    """An id in OpenCode's own form for sessions: newest sorts first, the rest random."""
+    value = ~(int(time.time() * 1000) * 0x1000 + secrets.randbelow(0x1000))
+    stamp = "".join(f"{(value >> (40 - 8 * index)) & 0xFF:02x}" for index in range(6))
+    return "ses_" + stamp + "".join(secrets.choice(BASE62) for _ in range(14))
+
+
+def _launch(folder: Path, program: str, title: str, terminal: str) -> None:
+    command = f"cd {shlex.quote(str(folder))} && {LINK}=1 exec {program}"
     if terminal and sys.platform != "win32":
         try:
             subprocess.Popen([*shlex.split(terminal), "sh", "-c", command])
@@ -69,7 +92,7 @@ def open_claude(folder: Path, *, resume: bool = False, terminal: str = "") -> No
         return
     if sys.platform == "win32":
         subprocess.Popen(
-            ["cmd", "/c", "start", "Claude Code", "/D", str(folder), "cmd", "/k", claude],
+            ["cmd", "/c", "start", title, "/D", str(folder), "cmd", "/k", program],
             env={**os.environ, LINK: "1"},
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )

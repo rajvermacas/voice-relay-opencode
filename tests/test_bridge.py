@@ -53,7 +53,7 @@ async def test_a_task_goes_to_the_only_session_without_a_name() -> None:
     bridge = Bridge(interval=0)
     call = Call(text="run the lint")
     await bridge._send_task(call)  # type: ignore[arg-type]
-    assert call.result.startswith("not sent: no Claude Code session")
+    assert call.result.startswith("not sent: no Claude Code or OpenCode session")
 
     bridge, _ = await voiced("shop")
     await bridge._send_task(call)  # type: ignore[arg-type]
@@ -150,6 +150,41 @@ async def test_open_session_opens_the_spoken_folder_and_its_link_gets_the_task(
         "kind": TASK,
         "text": QUOTE.format(text="run the tests"),
     }
+
+
+async def test_an_opencode_session_opened_by_voice_claims_its_link_and_starts_with_the_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "shop").mkdir()
+    opened: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        terminal,
+        "open_opencode",
+        lambda folder, session_id, **how: opened.append((session_id, how["prompt"])),
+    )
+    bridge, worker = await voiced()
+    await bridge.link("shop", "shop", str(tmp_path / "shop"))
+    folder = str((tmp_path / "shop").resolve())
+
+    call = Call(folder="shop", agent="opencode", task="run the tests")
+    await bridge._open_session(call)  # type: ignore[arg-type]
+    [(session_id, prompt)] = opened
+    assert session_id.startswith("ses_") and prompt == QUOTE.format(text="run the tests")
+    assert "OpenCode in shop" in call.result
+    assert await bridge.claim("ses_other", "", "shop") is None  # a session the voice did not open
+    assert await bridge.claim(session_id, folder, "shop") == "shop 2"
+    assert bridge.sessions[session_id].running and bridge.sessions[session_id].agent == "OpenCode"
+    assert await bridge.claim(session_id, folder, "shop") is None  # once only
+
+    await bridge.answer(bridge.sessions[session_id], "all green")
+    assert (
+        worker.frames[-1].messages[0]["content"].startswith("OpenCode in shop 2 finished its turn")
+    )
+
+    await bridge._open_session(Call(folder="shop", agent="opencode", resume=True))  # type: ignore[arg-type]
+    assert opened[-1] == ("", "")
+    assert await bridge.claim("ses_continued", folder, "shop") == "shop 3"  # by folder on resume
+    assert not bridge.sessions["ses_continued"].running
 
 
 async def test_routes_refuse_other_websites_a_wrong_token_and_an_unknown_session() -> None:

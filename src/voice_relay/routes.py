@@ -15,7 +15,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from . import desktop, settings
 from .bridge import Bridge
 from .processors import Microphone
-from .sessions import Session
+from .sessions import AGENTS, CLAUDE, Session
 
 SESSION_HEADER = "x-claude-session"
 PAGES = {"client": "/voice", "settings": "/settings"}
@@ -73,8 +73,20 @@ def mount(
     async def link(request: Request) -> Response:
         authorize(request)
         body = await _body(request)
-        name = await bridge.link(_session_id(request), _text(body, "name"), _text(body, "cwd", ""))
+        agent = AGENTS.get(_text(body, "agent", "claude"), CLAUDE)
+        name = await bridge.link(
+            _session_id(request), _text(body, "name"), _text(body, "cwd", ""), agent
+        )
         return JSONResponse({"name": name})
+
+    @app.post("/claude/claim")
+    async def claim(request: Request) -> Response:
+        """An OpenCode session asks whether the voice opened it; if so, it is linked now."""
+        authorize(request)
+        body = await _body(request)
+        cwd = _text(body, "cwd", "")
+        name = await bridge.claim(_session_id(request), cwd, _text(body, "name"))
+        return JSONResponse({"claimed": name is not None, "name": name})
 
     @app.post("/claude/unlink")
     async def unlink(request: Request) -> Response:
@@ -162,7 +174,7 @@ def _delivered(delivered: bool, kind: str) -> Response:
     """204 when the voice client got it, 202 when none is connected. 409 means an unknown
     session alone, the mod's cue to link again."""
     if not delivered:
-        logger.info("a Claude Code {} found no voice client", kind)
+        logger.info("a session {} found no voice client", kind)
     return Response(status_code=204 if delivered else 202)
 
 
@@ -186,5 +198,5 @@ def _text(body: dict[str, Any], field: str, default: str | None = None) -> str:
 def _session_id(request: Request) -> str:
     session_id = request.headers.get(SESSION_HEADER, "")
     if not session_id:
-        raise HTTPException(400, f"{SESSION_HEADER}: expected a Claude Code session id")
+        raise HTTPException(400, f"{SESSION_HEADER}: expected a Claude Code or OpenCode session id")
     return session_id

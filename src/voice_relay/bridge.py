@@ -1,5 +1,5 @@
-"""The voice side of the link: the tools the voice model calls, and the Claude Code news it
-hears. Progress waits for a quiet conversation and the narration interval."""
+"""The voice side of the link: the tools the voice model calls, and the Claude Code and OpenCode
+news it hears. Progress waits for a quiet conversation and the narration interval."""
 
 from __future__ import annotations
 
@@ -14,33 +14,37 @@ from pipecat.pipeline.worker import PipelineWorker
 from pipecat.services.llm_service import FunctionCallParams, LLMService
 
 from . import settings, terminal
-from .sessions import ABORT, TASK, Session, Sessions
+from .sessions import ABORT, AGENTS, CLAUDE, OPENCODE, TASK, Session, Sessions
 
 DEVELOPER = "developer"
-ANSWER = "Claude Code in {name} finished its turn. Its final text:\n\n{answer}"
+ANSWER = "{agent} in {name} finished its turn. Its final text:\n\n{answer}"
 STOPPED = "(The operator stopped this turn before it finished.)"  # the mod's ABORTED
-PROGRESS = "Claude Code progress since the last update:\n\n{progress}"
-HISTORY = "Claude Code conversation so far in {name}:\n\n<conversation>\n{history}\n</conversation>"
-WAITING = "Claude Code in {name} waits at the screen for the operator to approve: {action}"
-TYPED = "The operator typed this to Claude Code in {name} directly:\n\n{text}"
-LINKED = "Claude Code sessions linked now: {names}."
+PROGRESS = "Progress since the last update:\n\n{progress}"
+HISTORY = "{agent} conversation so far in {name}:\n\n<conversation>\n{history}\n</conversation>"
+WAITING = "{agent} in {name} waits at the screen for the operator to approve: {action}"
+TYPED = "The operator typed this to {agent} in {name} directly:\n\n{text}"
+LINKED = "Sessions linked now: {names}."
 QUOTE = 'The operator says, through the voice link: "{text}"'
 QUIET_SECONDS = 1.5
 REPLY_SECONDS = 4.0  # a message that runs the LLM: its spoken reply starts within this time
-RESUMED = "Claude Code and its last conversation"
+RESUMED = "{agent} and its last conversation"
 OPENED = "opened a new terminal with {what} in {folder}. It links in a few seconds as {folder}."
+HELD = " The task goes to it once it links."
+FIRST_PROMPT = (
+    " For OpenCode, that happens at the first prompt the operator sends it at the screen."
+)
 UNTRUSTED = (
     " Claude Code never ran in this folder: it asks at the screen to trust the folder first."
 )
 
 SESSION = {
     "type": "string",
-    "description": "The name of the Claude Code session. Leave empty when one session is linked.",
+    "description": "The name of the session. Leave empty when one session is linked.",
 }
 SEND_TASK = FunctionSchema(
     name="send_task",
     description=(
-        "Sends what the operator said to one Claude Code session, as a quote. "
+        "Sends what the operator said to one Claude Code or OpenCode session, as a quote. "
         "Pass their words as said. Fix only speech recognition errors and drop filler "
         "sounds such as uh and um. The answer arrives later as a developer message."
     ),
@@ -52,7 +56,7 @@ SEND_TASK = FunctionSchema(
 )
 ABORT_TURN = FunctionSchema(
     name="abort",
-    description="Stops the Claude Code turn that runs now in one session.",
+    description="Stops the Claude Code or OpenCode turn that runs now in one session.",
     properties={
         "session": SESSION,
         "then": {
@@ -66,11 +70,16 @@ ABORT_TURN = FunctionSchema(
 OPEN_SESSION = FunctionSchema(
     name="open_session",
     description=(
-        "Opens a new terminal window with Claude Code in a project folder, and links it to the "
-        "voice link. A task given here goes to it once it links."
+        "Opens a new terminal window with Claude Code or OpenCode in a project folder, and links "
+        "it to the voice link. A task given here goes to it once it links."
     ),
     properties={
         "folder": {"type": "string", "description": "The project folder name the operator said."},
+        "agent": {
+            "type": "string",
+            "enum": list(AGENTS),
+            "description": "opencode when the operator asks for OpenCode, else claude.",
+        },
         "task": {
             "type": "string",
             "description": "Work the operator asked the new session to do, in their words. Not "
@@ -141,7 +150,7 @@ class Bridge:
         return self._worker is not None or bool(self.sessions.live())
 
     def linked_line(self) -> str:
-        names = ", ".join(session.name for session in self.sessions.all())
+        names = ", ".join(f"{session.agent} in {session.name}" for session in self.sessions.all())
         return LINKED.format(names=names or "none")
 
     def state(self) -> list[dict[str, Any]]:
@@ -150,14 +159,24 @@ class Bridge:
             for session in self.sessions.all()
         ]
 
-    async def link(self, session_id: str, name: str, folder: str) -> str:
-        session, new = self.sessions.link(session_id, name, folder)
+    async def link(self, session_id: str, name: str, folder: str, agent: str = CLAUDE) -> str:
+        session, new = self.sessions.link(session_id, name, folder, agent)
         if new and self._worker is not None:
             session.want_history()
             await self._append(self.linked_line(), run=False)
         if new:
             self.sessions.release(session)
         return session.name
+
+    async def claim(self, session_id: str, folder: str, name: str) -> str | None:
+        """Links an OpenCode session that a voice open waits for, and gives its name; None for any
+        other session."""
+        task = self.sessions.claim(session_id, folder)
+        if task is None:
+            return None
+        linked = await self.link(session_id, name, folder, OPENCODE)
+        self.sessions[session_id].running = task
+        return linked
 
     async def unlink(self, session_id: str) -> None:
         if self.sessions.unlink(session_id):
@@ -170,11 +189,15 @@ class Bridge:
             self._narration = asyncio.create_task(self._narrate())
 
     async def history(self, session: Session, text: str) -> bool:
-        return await self._append(HISTORY.format(name=session.name, history=text), run=False)
+        return await self._append(
+            HISTORY.format(agent=session.agent, name=session.name, history=text), run=False
+        )
 
     async def typed(self, session: Session, text: str) -> bool:
         session.running = True
-        return await self._append(TYPED.format(name=session.name, text=text), run=False)
+        return await self._append(
+            TYPED.format(agent=session.agent, name=session.name, text=text), run=False
+        )
 
     async def answer(self, session: Session, text: str) -> bool:
         stopped, restarting = session.stopping and text == STOPPED, session.restarting
@@ -183,12 +206,16 @@ class Bridge:
         self._drop(session)
         if stopped:  # the operator asked for it and heard it confirmed
             return True
-        return await self._append(ANSWER.format(name=session.name, answer=text))
+        return await self._append(
+            ANSWER.format(agent=session.agent, name=session.name, answer=text)
+        )
 
     async def waiting(self, session: Session, action: str) -> bool:
         session.waiting = True
         self._drop(session)
-        return await self._append(WAITING.format(name=session.name, action=action))
+        return await self._append(
+            WAITING.format(agent=session.agent, name=session.name, action=action)
+        )
 
     async def _send_task(self, params: FunctionCallParams) -> None:
         found = self.sessions.find(str(params.arguments.get("session") or ""))
@@ -197,7 +224,7 @@ class Bridge:
             return
         busy, found.running = found.running, True
         found.send(TASK, QUOTE.format(text=str(params.arguments.get("text", ""))))
-        after = ", Claude Code starts it after the current turn" if busy else ""
+        after = f", {found.agent} starts it after the current turn" if busy else ""
         await params.result_callback(f"sent to {found.name}{after}")
 
     async def _abort(self, params: FunctionCallParams) -> None:
@@ -218,22 +245,39 @@ class Bridge:
         name = str(params.arguments.get("folder") or "")
         task = str(params.arguments.get("task") or "").strip()
         resume = params.arguments.get("resume") is True
+        agent = AGENTS.get(str(params.arguments.get("agent") or ""), CLAUDE)
         folder = terminal.choose(name, self._roots())
         if isinstance(folder, str):
             await params.result_callback(f"not opened: {folder}")
             return
+        command = settings.environment().get("VOICE_RELAY_TERMINAL", "").strip()
+        quoted = QUOTE.format(text=task) if task else ""
         try:
-            command = settings.environment().get("VOICE_RELAY_TERMINAL", "").strip()
-            await asyncio.to_thread(terminal.open_claude, folder, resume=resume, terminal=command)
+            if agent == OPENCODE:
+                opened = await self._open_opencode(folder, quoted, resume, command)
+            else:
+                opened = await asyncio.to_thread(self._open_claude, folder, quoted, resume, command)
         except OSError as error:
             await params.result_callback(f"not opened: {error}")
             return
+        what = RESUMED.format(agent=agent) if resume else agent
+        await params.result_callback(OPENED.format(folder=folder.name, what=what) + opened)
+
+    def _open_claude(self, folder: Path, task: str, resume: bool, command: str) -> str:
+        terminal.open_claude(folder, resume=resume, terminal=command)
         if task:
-            self.sessions.hold(folder, QUOTE.format(text=task))
-        held = " The task goes to it once it links." if task else ""
-        opened = OPENED.format(folder=folder.name, what=RESUMED if resume else "Claude Code")
+            self.sessions.hold(folder, task)
         trust = "" if terminal.trusted(folder) else UNTRUSTED
-        await params.result_callback(opened + trust + held)
+        return trust + (HELD if task else "")
+
+    async def _open_opencode(self, folder: Path, task: str, resume: bool, command: str) -> str:
+        """OpenCode gets the task as its first prompt, and the session claims its link with it."""
+        session_id = "" if resume else terminal.new_opencode_id()
+        self.sessions.expect(session_id or str(folder.resolve()), task=bool(task))
+        await asyncio.to_thread(
+            terminal.open_opencode, folder, session_id, prompt=task, terminal=command
+        )
+        return HELD if task else FIRST_PROMPT
 
     def _roots(self) -> list[Path]:
         projects = settings.environment().get("VOICE_RELAY_PROJECTS", "").strip()

@@ -1,11 +1,13 @@
 // Voice relay for OpenCode 2.x (Promise plugin API). The OpenCode side of the voice bridge: it speaks the same
-// /claude/* protocol as the Claude Code module (hooks/register.ts) and starts the same voice server.
-// Install: add { "package": "/Users/mrinalraj/Projects/voice-relay-opencode" } to "plugins" in ~/.config/opencode/opencode.json, then run
-// /voice-relay in a session. Options: "port" (7860), "root" (the voice-relay plugin folder that holds the server).
+// /claude/* protocol as the Claude Code module (hooks/register.ts) and starts the same voice server, from this repo.
+// Install: add { "package": "<this repo>/opencode" } to "plugins" in ~/.config/opencode/opencode.json, then run
+// /voice-relay in a session. A session the voice agent opened links itself at its first prompt.
+// Options: "port" (7860), "root" (the folder that holds the voice server; this repo by default).
 import { execFile } from 'node:child_process'
-import { readdir, readFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const RETRY_MS = 5000
 const START_MS = 600_000 // the first start installs the server
@@ -14,7 +16,7 @@ const TARGET_CHARS = 60
 const HISTORY_CHARS = 24_000 // the newest messages of the session, about 6k tokens
 const MESSAGE_CHARS = 4_000
 const TOKEN_FILE = path.join(homedir(), '.config/voice-relay/token')
-const SERVER_ROOT = path.join(homedir(), '.claude/plugins/cache/softcery/voice-relay')
+const SERVER_ROOT = fileURLToPath(new URL('..', import.meta.url))
 const STOPPED = 'The operator stopped the previous request before it finished. Resume it only if this prompt asks for it.'
 const ABORTED = '(The operator stopped this turn before it finished.)'
 const FAILED = '(This turn failed before it finished.)'
@@ -58,16 +60,18 @@ async function command(relay, sessionID, args) {
   void connect(relay, sessionID)
 }
 
-/** Links the session and opens the voice window, which asks for any missing key itself. */
-async function connect(relay, sessionID) {
+/** Links the session and opens the voice window, which asks for any missing key itself. A claimed session was
+ * opened from the voice window, so `claim` passes its link reply instead and the window stays as it is. */
+async function connect(relay, sessionID, claimed) {
   const link = relay.links.get(sessionID) ?? { sessionID, attempt: 0, text: '', tools: [], names: new Map() }
   relay.links.set(sessionID, link)
   const attempt = ++link.attempt // a newer /voice-relay or off ends an older connect
   link.on = false
-  if (!(await ready(relay)) || link.attempt !== attempt || !(await linkSession(relay, link))) return
+  if (claimed) link.name = claimed
+  else if (!(await ready(relay)) || link.attempt !== attempt || !(await linkSession(relay, link))) return
   link.on = true
   if (!link.polling) void poll(relay, link)
-  await call(relay, link, '/desktop/open', { page: 'client' })
+  if (!claimed) await call(relay, link, '/desktop/open', { page: 'client' })
 }
 
 async function stop(relay, link, path) {
@@ -83,8 +87,7 @@ async function ready(relay) {
 }
 
 async function start(relay) {
-  const root = relay.ctx.options.root ?? (await newest(SERVER_ROOT))
-  if (root === undefined) return false
+  const root = relay.ctx.options.root ?? SERVER_ROOT
   const args = ['run', '--frozen', '--no-dev', '--quiet', '--project', root, 'voice-relay', 'start']
   const env = { ...process.env, VOICE_RELAY_PORT: String(relay.ctx.options.port || 7860) }
   return new Promise(resolve => {
@@ -92,21 +95,26 @@ async function start(relay) {
   })
 }
 
-/** The newest installed version of the voice-relay Claude Code plugin, which carries the server. */
-async function newest(folder) {
-  const versions = await readdir(folder).catch(() => [])
-  const sorted = versions.filter(name => /^\d+\.\d+\.\d+/.test(name)).sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
-  return sorted.length > 0 ? path.join(folder, sorted.at(-1)) : undefined
-}
-
 async function linkSession(relay, link) {
-  const session = await relay.ctx.session.get({ sessionID: link.sessionID }).catch(() => undefined)
-  const cwd = session?.location?.directory ?? relay.ctx.location?.directory ?? process.cwd()
-  const folder = cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? 'session'
-  const reply = await call(relay, link, '/claude/link', { name: folder, cwd })
+  const reply = await call(relay, link, '/claude/link', { ...(await where(relay, link.sessionID)), agent: 'opencode' })
   if (reply.status !== 200) return false
   link.name = JSON.parse(reply.text).name
   return true
+}
+
+/** The session's folder, and its name for the voice agent. */
+async function where(relay, sessionID) {
+  const session = await relay.ctx.session.get({ sessionID }).catch(() => undefined)
+  const cwd = session?.location?.directory ?? relay.ctx.location?.directory ?? process.cwd()
+  return { name: cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? 'session', cwd }
+}
+
+/** Links a session the voice agent opened. Awaited by the prompt hook, so the link is on before the turn starts. */
+async function claim(relay, sessionID) {
+  if (!(await up(relay))) return
+  const reply = await call(relay, { sessionID }, '/claude/claim', await where(relay, sessionID))
+  const claimed = reply.status === 200 ? JSON.parse(reply.text) : {}
+  if (claimed.claimed) await connect(relay, sessionID, claimed.name)
 }
 
 async function poll(relay, link) {
@@ -138,9 +146,9 @@ async function run(relay, command, link) {
 }
 
 /** Tells the next prompt that a voice abort cut the last turn short, and echoes typed prompts to the voice window. */
-function submitted(relay, e) {
+async function submitted(relay, e) {
   const link = relay.links.get(e.sessionID)
-  if (!link?.on) return
+  if (!link?.on) return claim(relay, e.sessionID)
   if (link.stopped) e.prompt.text = `${STOPPED}\n\n${e.prompt.text}`
   link.stopped = false
   if (e.metadata?.source !== SOURCE && e.prompt.text.trim() !== '') void call(relay, link, '/claude/typed', { text: e.prompt.text })
