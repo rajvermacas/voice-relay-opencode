@@ -71,7 +71,7 @@ async def bot(runner_args: RunnerArguments) -> None:
         window,
         _messages(recalled),
         prompt=current.prompt,
-        tools=estimate(json.dumps([schema.to_dict() for schema in TOOLS])),
+        tools=estimate(json.dumps([schema.to_default_dict() for schema in TOOLS])),
     )
     BRIDGE.context.bind(context)
     user, assistant = LLMContextAggregatorPair(

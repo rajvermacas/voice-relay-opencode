@@ -17,6 +17,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 function fake() {
   const state = {
     linked: false,
+    closed: false, // closed by voice on the server while the plugin missed the close command
     unlinked: 0,
     linkCalls: 0,
     interrupts: 0,
@@ -34,6 +35,8 @@ function fake() {
     const json = (status, body) => new Response(JSON.stringify(body), { status })
     if (route === '/claude/health') return json(200, { service: 'voice-relay', problems: [] })
     if (route === '/claude/link') {
+      if (state.closed && JSON.parse(init.body).restore) return new Response(null, { status: 410 })
+      state.closed = false
       state.linked = true
       state.linkCalls += 1
       return json(200, { name: 'Projects' })
@@ -44,10 +47,15 @@ function fake() {
       return new Response(null, { status: 204 })
     }
     if (route === '/claude/next') {
-          if (!state.linked) return new Response(null, { status: 409 })
+      if (state.closed) return new Response(null, { status: 410 })
+      if (!state.linked) return new Response(null, { status: 409 })
       while (!state.queue.length) {
         if (!state.linked) return new Response(null, { status: 204 })
         await Promise.race([new Promise(resolve => state.waiters.push(resolve)), sleep(3000)])
+        if (state.late) { // a 410 that was already on its way when the operator linked again
+          state.late = false
+          return new Response(null, { status: 410 })
+        }
       }
       return json(200, state.queue.shift())
     }
@@ -121,4 +129,51 @@ test('a plugin reload links its sessions again', async () => {
   for (let tries = 0; tries < 20 && (await links()).length > 0; tries += 1) await sleep(200)
   assert.deepEqual(await links(), [], 'an explicit close is forgotten, so a reload cannot relink it')
   await second()
+})
+
+test('a session closed by voice while the plugin missed the close stays closed, even after a reload', async () => {
+  const relay = fake()
+  const links = () => readFile(path.join(home, 'opencode-links.json'), 'utf8').then(JSON.parse, () => [])
+  await writeFile(path.join(home, 'opencode-links.json'), JSON.stringify(['ses_1']))
+  const first = await plugin.setup(relay.ctx)
+  await sleep(300)
+  assert.equal(relay.state.linkCalls, 1)
+
+  // the server dropped the link on a repeat close; the plugin's next poll is refused with 410
+  relay.state.linked = false
+  relay.state.closed = true
+  relay.wake()
+  for (let tries = 0; tries < 20 && (await links()).length > 0; tries += 1) await sleep(200)
+  assert.deepEqual(await links(), [], 'the closed session is forgotten')
+  assert.equal(relay.state.linkCalls, 1, 'and never linked again on its own')
+  await first()
+
+  // a stale links file (say, a close missed while the plugin was down) cannot resurrect it either
+  await writeFile(path.join(home, 'opencode-links.json'), JSON.stringify(['ses_1']))
+  const second = await plugin.setup(relay.ctx)
+  await sleep(400)
+  assert.equal(relay.state.linked, false, 'the reload\'s relink was refused')
+  assert.deepEqual(await links(), [], 'and the refused id was forgotten')
+  await second()
+})
+
+test('a late 410 does not end a link the operator just made again', async () => {
+  const relay = fake()
+  const links = () => readFile(path.join(home, 'opencode-links.json'), 'utf8').then(JSON.parse, () => [])
+  await writeFile(path.join(home, 'opencode-links.json'), JSON.stringify(['ses_1']))
+  const dispose = await plugin.setup(relay.ctx)
+  await sleep(300)
+  relay.state.late = true // the waiting poll's answer is a 410 from before the new link
+  await relay.run('') // the operator's /voice-relay
+  await sleep(300)
+  assert.equal(relay.state.linkCalls, 2)
+  relay.wake()
+  await sleep(300)
+  assert.equal(relay.state.late, false, 'the stale 410 was delivered')
+  assert.deepEqual(await links(), ['ses_1'], 'and the session is still remembered')
+  relay.state.queue.push({ kind: 'close', text: '' })
+  relay.wake()
+  for (let tries = 0; tries < 20 && (await links()).length > 0; tries += 1) await sleep(200)
+  assert.deepEqual(await links(), [], 'the link still polls: it takes the next close')
+  await dispose()
 })

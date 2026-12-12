@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .settings import CONFIG_DIR
 
 TASK = "task"
 ABORT = "abort"
@@ -19,6 +22,8 @@ HOLD_SECONDS = 300.0  # time for a new terminal to open and its session to link
 CLAIM_SECONDS = (
     600.0  # an OpenCode session opened without a task claims its link at its first prompt
 )
+CLOSED_FILE = CONFIG_DIR / "closed-sessions.json"  # outlives the server, which stops when idle
+CLOSED_SECONDS = 7 * 24 * 3600.0  # a close older than this is forgotten, so the file stays small
 CLAUDE = "Claude Code"
 OPENCODE = "OpenCode"
 AGENTS = {"claude": CLAUDE, "opencode": OPENCODE}
@@ -86,6 +91,8 @@ class Sessions:
         self._by_id: dict[str, Session] = {}
         self._held: dict[str, tuple[str, float]] = {}
         self._claims: dict[str, tuple[bool, float]] = {}
+        # closed by voice, with when: only the operator's own /voice-relay links them again
+        self._closed: dict[str, float] = _load_closed()
 
     def __contains__(self, session_id: str) -> bool:
         return session_id in self._by_id
@@ -96,6 +103,8 @@ class Sessions:
     def link(
         self, session_id: str, name: str, folder: str, agent: str = CLAUDE
     ) -> tuple[Session, bool]:
+        if self._closed.pop(session_id, None) is not None:
+            _save_closed(self._closed)
         session = self._by_id.get(session_id)
         if session is not None:
             session.polled = time.monotonic()
@@ -107,7 +116,20 @@ class Sessions:
         return session, True
 
     def unlink(self, session_id: str) -> bool:
-        return self._by_id.pop(session_id, None) is not None
+        session = self._by_id.pop(session_id, None)
+        if session is not None:
+            self._dropped(session)
+        return session is not None
+
+    def _dropped(self, session: Session) -> None:
+        """Remembers a session closed by voice, however it left: unlinked or gone stale."""
+        if session.closing:
+            self._closed[session.session_id] = time.time()
+            _save_closed(self._closed)
+
+    def closed(self, session_id: str) -> bool:
+        """True for a session closed by voice and not linked again by the operator since."""
+        return session_id in self._closed
 
     def hold(self, folder: Path, task: str) -> None:
         self._held[str(folder.resolve())] = (task, time.monotonic())
@@ -140,7 +162,7 @@ class Sessions:
     def prune(self) -> bool:
         stale = [key for key, session in self._by_id.items() if session.stale()]
         for session_id in stale:
-            del self._by_id[session_id]
+            self._dropped(self._by_id.pop(session_id))
         return bool(stale)
 
     def all(self) -> list[Session]:
@@ -182,3 +204,28 @@ class Sessions:
 def key(name: str) -> str:
     """Matches a spoken name to a folder name: case, spaces and punctuation do not count."""
     return re.sub(r"[\W_]+", "", name.lower())
+
+
+def _load_closed() -> dict[str, float]:
+    try:
+        stored = json.loads(CLOSED_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(stored, dict):
+        return {}
+    now = time.time()
+    return {
+        str(key): float(at)
+        for key, at in stored.items()
+        if isinstance(at, int | float) and now - at < CLOSED_SECONDS
+    }
+
+
+def _save_closed(closed: dict[str, float]) -> None:
+    now = time.time()
+    fresh = {key: at for key, at in closed.items() if now - at < CLOSED_SECONDS}
+    try:
+        CLOSED_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CLOSED_FILE.write_text(json.dumps(fresh), encoding="utf-8")
+    except OSError:
+        pass  # a close still holds for this server's lifetime

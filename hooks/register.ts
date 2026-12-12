@@ -151,12 +151,15 @@ async function start($: EngineInterface, options: PluginOptions): Promise<boolea
   return true
 }
 
-async function linkSession($: EngineInterface, link: Link): Promise<boolean> {
+/** Links the session. `restore` marks a relink the mod makes on its own, which the server refuses
+ * (410) for a session the operator closed by voice; that refusal ends the link here too. */
+async function linkSession($: EngineInterface, link: Link, restore = false): Promise<boolean> {
   const cwd = await $.session.cwd()
   const folder = cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? 'session'
-  const reply = await call($, link, '/claude/link', { name: folder, cwd })
+  const reply = await call($, link, '/claude/link', { name: folder, cwd, ...(restore && { restore: true }) })
+  if (reply.status === 410) closed($, link)
   if (reply.status !== 200) {
-    $.ui.status(`the voice server answers ${reply.status || 'nothing'}`)
+    if (reply.status !== 410) $.ui.status(`the voice server answers ${reply.status || 'nothing'}`)
     return false
   }
   link.name = (JSON.parse(reply.text) as { name: string }).name
@@ -164,13 +167,27 @@ async function linkSession($: EngineInterface, link: Link): Promise<boolean> {
   return true
 }
 
+/** Ends a link the operator closed by voice while this mod missed the close command. */
+function closed($: EngineInterface, link: Link): void {
+  link.attempt += 1
+  link.on = false
+  const running = link.running
+  link.running = undefined
+  if (running) void $.turn.abort({ turnId: running }).catch(() => undefined) // as a close command would
+  $.ui.status(undefined)
+}
+
 async function poll($: EngineInterface, link: Link) {
   link.polling = true
   while (link.on) {
+    const attempt = link.attempt // a /voice-relay while this poll waits makes its answer stale
     const { status, text } = await call($, link, '/claude/next')
     if (!link.on) break
-    if (status === 409) {
-      if (!(await linkSession($, link))) await pause($, RETRY_MS)
+    if (link.attempt !== attempt) continue
+    if (status === 410) {
+      closed($, link)
+    } else if (status === 409) {
+      if (!(await linkSession($, link, true)) && link.on) await pause($, RETRY_MS)
     } else if (status === 200 || status === 204) {
       $.ui.status(`connected as ${link.name}`)
       if (status === 200) {
@@ -231,7 +248,7 @@ async function up($: EngineInterface, link: Link): Promise<boolean> {
 }
 
 /** One bridge call: a POST with a body, else a GET. Status 0 means no answer. */
-async function call($: EngineInterface, link: Link, path: string, body?: Record<string, string>): Promise<Reply> {
+async function call($: EngineInterface, link: Link, path: string, body?: Record<string, string | boolean>): Promise<Reply> {
   link.headers ??= await headers($)
   if (link.headers === undefined) return { status: 0, text: '' }
   const init = body === undefined ? { headers: link.headers } : { method: 'POST', headers: link.headers, body: JSON.stringify(body) }

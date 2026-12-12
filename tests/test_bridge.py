@@ -344,6 +344,55 @@ async def test_close_stops_the_turn_then_the_mod_unlinks_that_session_only() -> 
     assert worker.frames[-1].messages[0]["content"].endswith("Claude Code in api.")
 
 
+async def test_a_session_closed_by_voice_stays_closed_until_the_operator_links_it() -> None:
+    bridge = Bridge(interval=0)
+    await bridge.link("session-1", "shop", "")
+    app = mounted(bridge, History(Path("/nonexistent/history.jsonl")))
+    transport = httpx.ASGITransport(app=app)
+    body = {"name": "shop", "cwd": ""}
+    async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+        await bridge.close(bridge.sessions["session-1"])
+        # a reload relinking before the unlink arrives cannot revive the closing session
+        restore = {**body, "restore": True}
+        assert (await client.post("/claude/link", headers=HEADERS, json=restore)).status_code == 410
+        bridge.sessions["session-1"].polled = 0.0  # its client missed the close and stopped polling
+        await bridge.close(bridge.sessions["session-1"])  # a repeat close drops it here
+        assert "session-1" not in bridge.sessions
+
+        # the client's next poll learns it was closed, and a relink of its own is refused
+        assert (await client.get("/claude/next", headers=HEADERS)).status_code == 410
+        restore = {**body, "restore": True}
+        assert (await client.post("/claude/link", headers=HEADERS, json=restore)).status_code == 410
+        assert "session-1" not in bridge.sessions
+
+        # the operator's own /voice-relay links it again
+        assert (await client.post("/claude/link", headers=HEADERS, json=body)).status_code == 200
+        assert (await client.get("/claude/next", headers=HEADERS)).status_code == 204
+
+
+async def test_a_closed_session_that_goes_stale_stays_closed_after_a_restart() -> None:
+    bridge = Bridge(interval=0)
+    await bridge.link("session-1", "shop", "")
+    await bridge.close(bridge.sessions["session-1"])
+    bridge.sessions["session-1"].polled = 0.0  # its client missed the close and went quiet
+    assert bridge.sessions.prune()
+    assert bridge.sessions.closed("session-1")
+
+    restarted = sessions.Sessions()  # the server stopped when idle; the next one reads the file
+    assert restarted.closed("session-1")
+    restarted.link("session-1", "shop", "")  # the operator's own /voice-relay
+    assert not sessions.Sessions().closed("session-1")
+
+
+def test_old_or_broken_close_records_are_ignored(closed_sessions: Path) -> None:
+    old = time.time() - sessions.CLOSED_SECONDS - 1
+    closed_sessions.write_text(f'{{"old": {old}, "bad": "x"}}', encoding="utf-8")
+    assert not sessions.Sessions().closed("old")
+    assert not sessions.Sessions().closed("bad")
+    closed_sessions.write_text("not json", encoding="utf-8")
+    assert not sessions.Sessions().closed("old")
+
+
 async def test_the_stop_button_aborts_a_turn() -> None:
     bridge = Bridge(interval=0)
     await bridge.link("session-1", "shop", "")

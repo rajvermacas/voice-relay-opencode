@@ -70,6 +70,8 @@ def mount(
     def linked(request: Request) -> Session:
         authorize(request)
         session_id = _session_id(request)
+        if bridge.sessions.closed(session_id):
+            raise HTTPException(410, f"{SESSION_HEADER}: this session was closed by voice")
         if session_id not in bridge.sessions:
             raise HTTPException(409, f"{SESSION_HEADER}: expected a linked session")
         return bridge.sessions[session_id]
@@ -83,6 +85,12 @@ def mount(
         authorize(request)
         body = await _body(request)
         agent = AGENTS.get(_text(body, "agent", "claude"), CLAUDE)
+        session_id = _session_id(request)
+        closing = session_id in bridge.sessions and bridge.sessions[session_id].closing
+        if body.get("restore") is True and (closing or bridge.sessions.closed(session_id)):
+            # a client relinking on its own (a 409, a reload) must not undo a close by voice,
+            # even one whose unlink never arrived
+            raise HTTPException(410, f"{SESSION_HEADER}: this session was closed by voice")
         name = await bridge.link(
             _session_id(request), _text(body, "name"), _text(body, "cwd", ""), agent
         )
