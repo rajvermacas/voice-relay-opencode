@@ -4,5 +4,5 @@
   "private": true,
   "description": "Voice relay for OpenCode 2.x: talk to an OpenCode session through the voice-relay server.",
   "type": "module",
-  "exports": { ".": "./server.js" }
+  "exports": { ".": "./server.js", "./server": "./server.js", "./tui": "./tui.js" }
 }

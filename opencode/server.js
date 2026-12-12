@@ -20,16 +20,33 @@ const SERVER_ROOT = fileURLToPath(new URL('..', import.meta.url))
 const STOPPED = 'The operator stopped the previous request before it finished. Resume it only if this prompt asks for it.'
 const ABORTED = '(The operator stopped this turn before it finished.)'
 const FAILED = '(This turn failed before it finished.)'
+const SERVER_FAILED = 'The voice server did not start. Check that uv is installed, then run /voice-relay again. Logs: ~/.config/voice-relay.'
 const SOURCE = 'voice-relay' // metadata on voice tasks, so they are not echoed back as typed prompts
 const EVENTS = [
   'session.execution.started', 'session.execution.succeeded', 'session.execution.interrupted', 'session.execution.failed',
   'session.text.ended', 'session.tool.input.started', 'session.tool.called', 'session.step.ended', 'permission.asked', 'session.deleted',
 ]
 
+/** Toasts for the TUI plugin (tui.js), since OpenCode plugins have no status line of their own. */
+export const NOTICES = {
+  id: 'voice-relay',
+  methods: {},
+  events: {
+    notice: {
+      schema: {
+        type: 'object',
+        properties: { sessionID: { type: 'string' }, message: { type: 'string' }, variant: { type: 'string' } },
+        required: ['sessionID', 'message', 'variant'],
+      },
+    },
+  },
+}
+
 export default {
   id: 'voice-relay',
   async setup(ctx) {
     const relay = { ctx, base: `http://127.0.0.1:${ctx.options.port || 7860}`, links: new Map(), alive: true }
+    relay.rpc = await ctx.rpc.register(NOTICES, {})
     await ctx.command.transform(editor =>
       editor.add({
         name: 'voice-relay',
@@ -51,12 +68,14 @@ async function command(relay, sessionID, args) {
   if (args === 'off' || args === 'quit') {
     if (link) await stop(relay, link, args === 'quit' ? '/desktop/quit' : '/claude/unlink')
     else if (args === 'quit') await call(relay, { sessionID }, '/desktop/quit', {})
-    return
+    return tell(relay, sessionID, args === 'quit' ? 'Voice server stopped for all sessions.' : 'Voice link off.', 'info')
   }
   if (args === 'settings') {
     if (await ready(relay)) await call(relay, { sessionID }, '/desktop/open', { page: 'settings' })
+    else await tell(relay, sessionID, SERVER_FAILED, 'warning')
     return
   }
+  await tell(relay, sessionID, 'Starting the voice link…', 'info')
   void connect(relay, sessionID)
 }
 
@@ -68,10 +87,18 @@ async function connect(relay, sessionID, claimed) {
   const attempt = ++link.attempt // a newer /voice-relay or off ends an older connect
   link.on = false
   if (claimed) link.name = claimed
-  else if (!(await ready(relay)) || link.attempt !== attempt || !(await linkSession(relay, link))) return
+  else if (!(await ready(relay))) return tell(relay, sessionID, SERVER_FAILED, 'warning')
+  else if (link.attempt !== attempt) return
+  else if (!(await linkSession(relay, link))) return tell(relay, sessionID, 'The voice server did not accept the link. Run /voice-relay again.', 'warning')
   link.on = true
   if (!link.polling) void poll(relay, link)
   if (!claimed) await call(relay, link, '/desktop/open', { page: 'client' })
+  const window = claimed ? '' : ` The voice window is at ${relay.base}/voice.`
+  await tell(relay, sessionID, `Voice link on as ${link.name}.${window}`, 'success')
+}
+
+async function tell(relay, sessionID, message, variant) {
+  await relay.rpc?.events.emit('notice', { sessionID, message, variant }).catch(() => undefined)
 }
 
 async function stop(relay, link, path) {
