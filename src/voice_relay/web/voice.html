@@ -213,7 +213,7 @@ li.waiting { outline: 1px solid var(--waiting); }
       </div>
       <div class="log" id="log" aria-live="polite"></div>
       <div class="log hidden" id="past-log"></div>
-      <form id="type">
+      <form id="type" onsubmit="return false">
         <wa-input id="typed" size="s" placeholder="Type to the voice agent" aria-label="Type to the voice agent" autocomplete="off"></wa-input>
         <wa-button id="send" type="submit" size="s" variant="brand">Send</wa-button>
       </form>
@@ -230,9 +230,29 @@ li.waiting { outline: 1px solid var(--waiting); }
   <wa-button slot="footer" id="install-ok" variant="brand">Install</wa-button>
 </wa-dialog>
 
+<script>
+// The page runs only once its module loads; until then, say what is wrong instead of dying quietly.
+setTimeout(() => {
+  if (window.__voiceRelayReady) return;
+  const hint = document.getElementById("hint");
+  if (hint) hint.textContent = "The voice client did not load. Check the internet, then reload this page (Cmd+Shift+R).";
+}, 12000);
+</script>
 <script type="module">
-import { PipecatClient } from "https://cdn.jsdelivr.net/npm/@pipecat-ai/client-js@1.13.1/+esm";
-import { SmallWebRTCTransport } from "https://cdn.jsdelivr.net/npm/@pipecat-ai/small-webrtc-transport@1.10.8/+esm";
+/* The voice client comes from a CDN: if it cannot load, the page must say so, and a mirror is
+   worth one try, since nothing on this page works without it. */
+async function load(name, version, path) {
+  const urls = [`https://cdn.jsdelivr.net/npm/${name}@${version}/${path}`, `https://esm.sh/${name}@${version}`];
+  for (const url of urls) {
+    try { return await import(url); } catch (error) { console.warn(`voice client: ${url} did not load`, error); }
+  }
+  const hint = document.getElementById("hint");
+  if (hint) hint.textContent = "The voice client did not load from its CDN. Check the internet, then reload this page (Cmd+Shift+R).";
+  document.getElementById("status").textContent = "Not connected";
+  throw new Error("the voice client did not load: check the internet, then reload this page");
+}
+const { PipecatClient } = await load("@pipecat-ai/client-js", "1.13.1", "+esm");
+const { SmallWebRTCTransport } = await load("@pipecat-ai/small-webrtc-transport", "1.10.8", "+esm");
 
 const TOKEN = "{{TOKEN}}";
 const PARTS = { stt: "Speech recognition", llm: "Agent model", tts: "Voice" };
@@ -809,6 +829,7 @@ $("sound").addEventListener("click", () => audio.play().then(() => $("sound").cl
 $("setup").addEventListener("submit", testAndStart);
 $("anyway").addEventListener("click", start);
 $("tip-close").addEventListener("click", () => $("tip").classList.add("hidden"));
+window.__voiceRelayReady = true; // the watchdog stays quiet: everything above is wired
 $("gear").addEventListener("click", showSetup);
 $("back").addEventListener("click", event => { event.preventDefault(); $("setup").classList.add("hidden"); $("talk").classList.remove("hidden"); });
 addEventListener("pagehide", () => client?.disconnect());
