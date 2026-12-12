@@ -30,7 +30,12 @@ def serve() -> int:
     # Linked sessions hold long polls open, so a quit must not wait for every request to finish.
     config = uvicorn.Config(None, host="127.0.0.1", port=PORT, log_level="warning", timeout_graceful_shutdown=2)  # type: ignore[arg-type]
     server = uvicorn.Server(config)
-    config.app = create_app(Bridge(), token(), quit=lambda: setattr(server, "should_exit", True))
+    from voice_relay_opencode.agent import Agent  # noqa: PLC0415 - Pipecat loads only when the server runs
+    from voice_relay_opencode.voice import Voice  # noqa: PLC0415
+
+    bridge = Bridge()
+    voice = Voice(Agent(bridge))
+    config.app = create_app(bridge, token(), quit=lambda: setattr(server, "should_exit", True), voice=voice)
     server.run()
     return 0
 

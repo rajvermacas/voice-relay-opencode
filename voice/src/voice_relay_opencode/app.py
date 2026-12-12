@@ -6,9 +6,11 @@ voice window drive sessions through the /control routes. Every route but /health
 
 from __future__ import annotations
 
+import asyncio
 import hmac
-from collections.abc import Awaitable, Callable
-from typing import Any
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
@@ -16,13 +18,23 @@ from fastapi.responses import JSONResponse
 from voice_relay_opencode.bridge import REPORTS, Bridge, UnknownSession
 from voice_relay_opencode.config import SERVICE
 
+if TYPE_CHECKING:  # the voice pipeline loads Pipecat and its models; tests of the bridge do without it
+    from voice_relay_opencode.voice import Voice
+
 SESSION_HEADER = "x-opencode-session"
 POLL_SECONDS = 25.0
 LOCAL_HOSTS = {"127.0.0.1", "localhost"}
 
 
-def create_app(bridge: Bridge, token: str, *, poll: float = POLL_SECONDS, quit: Callable[[], None] = lambda: None) -> FastAPI:
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+def create_app(
+    bridge: Bridge,
+    token: str,
+    *,
+    poll: float = POLL_SECONDS,
+    quit: Callable[[], None] = lambda: None,
+    voice: Voice | None = None,
+) -> FastAPI:
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=_lifespan(voice))
 
     @app.middleware("http")
     async def guard(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
@@ -42,6 +54,8 @@ def create_app(bridge: Bridge, token: str, *, poll: float = POLL_SECONDS, quit: 
 
     _session_routes(app, bridge, poll)
     _control_routes(app, bridge, quit)
+    if voice is not None:
+        _voice_routes(app, voice)
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -102,6 +116,29 @@ def _control_routes(app: FastAPI, bridge: Bridge, quit: Callable[[], None]) -> N
     @app.post("/control/quit", status_code=204)
     async def stop() -> None:
         quit()
+
+
+def _voice_routes(app: FastAPI, voice: Voice) -> None:
+    @app.post("/voice/offer")
+    async def offer(request: Request) -> Response:
+        answer = await voice.offer(await _body(request))
+        return Response(status_code=204) if answer is None else JSONResponse(answer)
+
+
+def _lifespan(voice: Voice | None) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        if voice is None:
+            yield
+            return
+        narrator = asyncio.get_running_loop().create_task(voice.narrate())
+        try:
+            yield
+        finally:
+            narrator.cancel()
+            await voice.close()
+
+    return lifespan
 
 
 def _session_id(request: Request) -> str:
