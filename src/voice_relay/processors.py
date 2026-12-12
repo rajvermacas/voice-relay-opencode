@@ -21,8 +21,13 @@ LONG_CHARS = 300  # a preamble is shorter, a long answer streams after this
 
 
 class Microphone:
+    """The operator's audio switches, shared by the voice window and the tray: `muted` stops the
+    microphone reaching the agent; `sound` off silences the agent's voice in the window, while its
+    words still show in the conversation."""
+
     def __init__(self) -> None:
         self.muted = False
+        self.sound = True
 
 
 class MuteGate(FrameProcessor):

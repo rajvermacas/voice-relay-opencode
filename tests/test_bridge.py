@@ -393,6 +393,25 @@ def test_old_or_broken_close_records_are_ignored(closed_sessions: Path) -> None:
     assert not sessions.Sessions().closed("old")
 
 
+async def test_sound_turns_off_and_on_apart_from_the_microphone() -> None:
+    app = mounted(Bridge(interval=0), History(Path("/nonexistent/history.jsonl")))
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+        state = (await client.get("/desktop/state", headers=HEADERS)).json()
+        assert (state["sound"], state["muted"]) == (True, False)
+        off = await client.post("/desktop/sound", headers=HEADERS, json={"sound": False})
+        assert off.status_code == 204
+        state = (await client.get("/desktop/state", headers=HEADERS)).json()
+        assert (state["sound"], state["muted"]) == (False, False), "the mic stays on"
+        await client.post("/desktop/sound", headers=HEADERS, json={"sound": True})
+        assert (await client.get("/desktop/state", headers=HEADERS)).json()["sound"] is True
+        bad = await client.post("/desktop/sound", headers=HEADERS, json={"sound": "off"})
+        assert bad.status_code == 400
+        wrong = {**HEADERS, "authorization": "Bearer nope"}
+        denied = await client.post("/desktop/sound", headers=wrong, json={"sound": False})
+        assert denied.status_code == 401
+
+
 async def test_the_stop_button_aborts_a_turn() -> None:
     bridge = Bridge(interval=0)
     await bridge.link("session-1", "shop", "")

@@ -101,6 +101,11 @@ class Tray:
             checked=lambda item: bool(self._state.get("muted")),
         )
         yield pystray.MenuItem(
+            "Mute sound",
+            lambda: self._post("/desktop/sound", {"sound": self._state.get("sound") is False}),
+            checked=lambda item: self._state.get("sound") is False,
+        )
+        yield pystray.MenuItem(
             "Settings", lambda: self._post("/desktop/open", {"page": "settings"})
         )
         yield pystray.Menu.SEPARATOR

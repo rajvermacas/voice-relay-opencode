@@ -157,6 +157,7 @@ def mount(
             {
                 "voice": bridge.voice(),
                 "muted": microphone.muted,
+                "sound": microphone.sound,
                 "sessions": bridge.state(use),
                 "context": bridge.context.state(),
                 "problems": len(settings.problems()),
@@ -230,6 +231,15 @@ def mount(
         if not isinstance(muted, bool):
             raise HTTPException(400, "muted: expected true or false")
         microphone.muted = muted
+        return Response(status_code=204)
+
+    @app.post("/desktop/sound")
+    async def sound(request: Request) -> Response:
+        authorize(request)
+        on = (await _body(request)).get("sound")
+        if not isinstance(on, bool):
+            raise HTTPException(400, "sound: expected true or false")
+        microphone.sound = on
         return Response(status_code=204)
 
     @app.post("/desktop/quit")
