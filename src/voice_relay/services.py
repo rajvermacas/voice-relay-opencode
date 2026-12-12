@@ -40,11 +40,12 @@ KEPT_MESSAGES = 12
 SPOKE_OVER = (
     "The operator spoke over you, and the speech recognition got no words."  # see the prompt
 )
-SUMMARY_PROMPT = """Summarize this voice session between an operator, a voice agent and Claude Code.
+SUMMARY_PROMPT = """Summarize this voice session between an operator, a voice agent and
+coding agents (Claude Code or OpenCode).
 Keep, as short facts:
 - each task the operator gave, with its conditions and limits;
-- what Claude Code did, found and changed, with file names;
-- open questions, choices Claude Code offered, and work still running or waiting;
+- what each coding agent did, found and changed, with file names;
+- open questions, choices a coding agent offered, and work still running or waiting;
 - decisions and preferences of the operator.
 Drop greetings, small talk and progress lines that a later answer replaced.
 Write only the summary."""

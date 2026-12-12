@@ -26,8 +26,8 @@ COLORS = {
 TITLES = {
     "off": "no voice window",
     "listening": "listening",
-    "working": "Claude Code works",
-    "waiting": "Claude Code waits for you",
+    "working": "a session works",
+    "waiting": "a session waits for you",
     "problem": "set up on the settings page",
 }
 
@@ -88,7 +88,7 @@ class Tray:
         for session in sessions:
             yield pystray.MenuItem(f"    {session['name']}: {_doing(session)}", None, enabled=False)
         if not sessions:
-            yield pystray.MenuItem("    No Claude Code session linked", None, enabled=False)
+            yield pystray.MenuItem("    No session linked", None, enabled=False)
         yield pystray.Menu.SEPARATOR
         yield pystray.MenuItem(
             "Voice window is open" if voice else "Open voice window",
