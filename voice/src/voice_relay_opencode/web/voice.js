@@ -36,9 +36,14 @@ async function connect() {
   try {
     mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })
     peer = new RTCPeerConnection()
+    // One audio line both ways: the microphone goes out on it and the agent's voice comes back on it. A second,
+    // receive-only line would get a silent track of its own, and the speaker would end up playing that one.
     mic.getTracks().forEach(track => peer.addTrack(track, mic))
-    peer.addTransceiver('audio', { direction: 'recvonly' })
-    peer.ontrack = event => { $('speaker').srcObject = event.streams[0] ?? new MediaStream([event.track]) }
+    peer.ontrack = event => {
+      if (event.track.kind !== 'audio') return
+      $('speaker').srcObject = new MediaStream([event.track])
+      $('speaker').play().catch(() => status('Click anywhere on this page to hear the agent.', true))
+    }
     peer.onconnectionstatechange = () => {
       if (peer?.connectionState === 'connected') status('Listening. Speak to your sessions.')
       if (['failed', 'closed', 'disconnected'].includes(peer?.connectionState)) disconnect('The voice link dropped. Connect again.')
@@ -117,6 +122,7 @@ $('connect').addEventListener('click', () => connect())
 $('mute').addEventListener('click', () => setMuted($('mute').getAttribute('aria-pressed') !== 'true'))
 $('settings').addEventListener('click', event => { event.preventDefault(); location.assign(`/settings#${token ?? ''}`) })
 window.addEventListener('pagehide', () => disconnect())
+document.addEventListener('click', () => { if ($('speaker').srcObject && $('speaker').paused) $('speaker').play().catch(() => undefined) })
 /** What keeps the voice from working, checked now and then: each check asks the providers. */
 async function checkProblems() {
   const { problems } = await api('/control/problems').catch(() => ({ problems: [] }))
