@@ -13,7 +13,7 @@ const STOPPED =
 const ABORTED = '(The operator stopped this turn before it finished.)'
 const UV = 'https://docs.astral.sh/uv/getting-started/installation/'
 
-type Command = { kind: 'task' | 'abort' | 'context'; text: string }
+type Command = { kind: 'task' | 'abort' | 'context' | 'close'; text: string }
 type Reply = { status: number; text: string }
 type Link = {
   on: boolean
@@ -76,7 +76,11 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e))
 
   on('turn.start', ($, e, next) => {
-    if (e.agentId === undefined) link.running = e.turnId
+    if (e.agentId === undefined) {
+      // a task already in flight can start after a close ended the link: stop it, never let it run
+      if (!link.on) void $.turn.abort({ turnId: e.turnId }).catch(() => undefined)
+      else link.running = e.turnId
+    }
     return next(e)
   })
 
@@ -185,9 +189,37 @@ async function run($: EngineInterface, command: Command, link: Link): Promise<vo
     void $.prompt.submit({ text: command.text, asUser: true }).catch(() => $.ui.status('a voice task failed'))
   } else if (command.kind === 'context') {
     await call($, link, '/claude/context', { history: await history($) })
+  } else if (command.kind === 'close') {
+    // stop the turn and end the link together: the abort is not awaited, so a slow cancel cannot
+    // hold up the unlink, and the unlink is retried, so a failed call cannot leave a zombie that
+    // keeps the session listed while nothing polls
+    const running = link.running
+    link.running = undefined
+    link.attempt += 1
+    link.on = false
+    if (running !== undefined) {
+      link.stopped = true
+      void $.turn.abort({ turnId: running }).catch(() => undefined)
+    }
+    let reply = await call($, link, '/claude/unlink', {})
+    for (let tries = 0; reply.status !== 204 && tries < 3; tries += 1) {
+      await pause($, RETRY_MS)
+      reply = await call($, link, '/claude/unlink', {})
+    }
+    $.ui.status(undefined)
+    if (reply.status !== 204) {
+      // unlinked nowhere: keep the session usable rather than stranded
+      link.on = true
+      if (!link.polling) void poll($, link)
+      $.ui.status('the voice link did not close; still connected')
+    }
   } else if (link.running !== undefined) {
-    await $.turn.abort({ turnId: link.running })
+    // not awaited: a slow cancel must not block the poll fetching the next command (a close
+    // queued behind it would leave the session linked after the operator heard it closed)
+    const running = link.running
+    link.running = undefined // issued once: a following close must not abort it again
     link.stopped = true
+    void $.turn.abort({ turnId: running }).catch(() => undefined)
   }
 }
 

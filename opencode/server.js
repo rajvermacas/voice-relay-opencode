@@ -4,18 +4,20 @@
 // /voice-relay in a session. A session the voice agent opened links itself at its first prompt.
 // Options: "port" (7860), "root" (the folder that holds the voice server; this repo by default).
 import { execFile } from 'node:child_process'
-import { readFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const RETRY_MS = 5000
+const CLOSE_MS = 120_000 // after a close, a turn that starts in this time is stopped at once
 const START_MS = 600_000 // the first start installs the server
 const LINE_CHARS = 400
 const TARGET_CHARS = 60
 const HISTORY_CHARS = 24_000 // the newest messages of the session, about 6k tokens
 const MESSAGE_CHARS = 4_000
 const TOKEN_FILE = path.join(process.env.VOICE_RELAY_HOME ?? path.join(homedir(), '.config/voice-relay'), 'token') // as the server finds it
+const LINKS_FILE = path.join(process.env.VOICE_RELAY_HOME ?? path.join(homedir(), '.config/voice-relay'), 'opencode-links.json') // the sessions to link again after a reload
 const SERVER_ROOT = fileURLToPath(new URL('..', import.meta.url))
 const STOPPED = 'The operator stopped the previous request before it finished. Resume it only if this prompt asks for it.'
 const ABORTED = '(The operator stopped this turn before it finished.)'
@@ -45,7 +47,7 @@ export const NOTICES = {
 export default {
   id: 'voice-relay',
   async setup(ctx) {
-    const relay = { ctx, base: `http://127.0.0.1:${ctx.options.port || 7860}`, links: new Map(), alive: true }
+    const relay = { ctx, base: `http://127.0.0.1:${ctx.options.port || 7860}`, links: new Map(), closing: new Set(), alive: true }
     relay.rpc = await ctx.rpc.register(NOTICES, {})
     await ctx.command.transform(editor =>
       editor.add({
@@ -56,9 +58,16 @@ export default {
     )
     await ctx.session.hook('prompt', e => submitted(relay, e))
     void watch(relay, ctx.event.subscribe({ types: EVENTS }))
+    void relink(relay) // after a plugin reload (a config change), link the sessions again
     return async () => {
+      // a reload disposes the plugin: stop polling, but keep the links, so the next instance
+      // links them again instead of the whole voice link silently ending
       relay.alive = false
-      await Promise.all([...relay.links.values()].map(link => stop(relay, link, '/claude/unlink')))
+      for (const link of relay.links.values()) {
+        link.attempt += 1
+        link.on = false
+        link.abort?.abort()
+      }
     }
   },
 }
@@ -66,6 +75,7 @@ export default {
 async function command(relay, sessionID, args) {
   const link = relay.links.get(sessionID)
   if (args === 'off' || args === 'quit') {
+    await forget(sessionID) // an explicit off: the next reload must not link it again
     if (link) await stop(relay, link, args === 'quit' ? '/desktop/quit' : '/claude/unlink')
     else if (args === 'quit') await call(relay, { sessionID }, '/desktop/quit', {})
     return tell(relay, sessionID, args === 'quit' ? 'Voice server stopped for all sessions.' : 'Voice link off.', 'info')
@@ -81,7 +91,7 @@ async function command(relay, sessionID, args) {
 
 /** Links the session and opens the voice window, which asks for any missing key itself. A claimed session was
  * opened from the voice window, so `claim` passes its link reply instead and the window stays as it is. */
-async function connect(relay, sessionID, claimed) {
+async function connect(relay, sessionID, claimed, quiet = false) {
   const link = relay.links.get(sessionID) ?? { sessionID, attempt: 0, text: '', tools: [], names: new Map() }
   relay.links.set(sessionID, link)
   const attempt = ++link.attempt // a newer /voice-relay or off ends an older connect
@@ -94,7 +104,43 @@ async function connect(relay, sessionID, claimed) {
   if (!link.polling) void poll(relay, link)
   if (!claimed) await call(relay, link, '/desktop/open', { page: 'client' })
   const window = claimed ? '' : ` The voice window is at ${relay.base}/voice.`
-  await tell(relay, sessionID, `Voice link on as ${link.name}.${window}`, 'success')
+  if (!quiet) await tell(relay, sessionID, `Voice link on as ${link.name}.${window}`, 'success')
+}
+
+/** Links again the sessions linked before a plugin reload, once their server answers. */
+async function relink(relay) {
+  const ids = await remembered()
+  if (!ids.length) return
+  for (const sessionID of ids) {
+    if (!relay.alive) return
+    const session = await relay.ctx.session.get({ sessionID }).catch(() => undefined)
+    if (!session) await forget(sessionID) // the session is gone: nothing to link
+    else await connect(relay, sessionID, undefined, true).catch(() => undefined)
+  }
+}
+
+/** The sessions linked before a reload: an explicit off, close or delete removes one. */
+async function remembered() {
+  return readFile(LINKS_FILE, 'utf8')
+    .then(text => JSON.parse(text))
+    .then(ids => (Array.isArray(ids) ? ids.filter(id => typeof id === 'string') : []))
+    .catch(() => [])
+}
+
+async function remember(sessionID) {
+  const ids = await remembered()
+  if (ids.includes(sessionID)) return
+  await writeLinks([...ids, sessionID])
+}
+
+async function forget(sessionID) {
+  const ids = await remembered()
+  if (ids.includes(sessionID)) await writeLinks(ids.filter(id => id !== sessionID))
+}
+
+async function writeLinks(ids) {
+  await mkdir(path.dirname(LINKS_FILE), { recursive: true, mode: 0o700 }).catch(() => undefined)
+  await writeFile(LINKS_FILE, JSON.stringify(ids), { mode: 0o600 }).catch(() => undefined)
 }
 
 async function tell(relay, sessionID, message, variant) {
@@ -126,6 +172,7 @@ async function linkSession(relay, link) {
   const reply = await call(relay, link, '/claude/link', { ...(await where(relay, link.sessionID)), agent: 'opencode' })
   if (reply.status !== 200) return false
   link.name = JSON.parse(reply.text).name
+  await remember(link.sessionID)
   return true
 }
 
@@ -141,7 +188,10 @@ async function claim(relay, sessionID) {
   if (!(await up(relay))) return
   const reply = await call(relay, { sessionID }, '/claude/claim', await where(relay, sessionID))
   const claimed = reply.status === 200 ? JSON.parse(reply.text) : {}
-  if (claimed.claimed) await connect(relay, sessionID, claimed.name)
+  if (claimed.claimed) {
+    await remember(sessionID)
+    await connect(relay, sessionID, claimed.name)
+  }
 }
 
 async function poll(relay, link) {
@@ -166,9 +216,39 @@ async function run(relay, command, link) {
     void session.prompt({ sessionID: link.sessionID, text: command.text, metadata: { source: SOURCE } }).catch(() => undefined)
   } else if (command.kind === 'context') {
     await call(relay, link, '/claude/context', { history: await history(relay, link.sessionID) })
+  } else if (command.kind === 'close') {
+    // stop the turn and end the link together: the interrupt is not awaited, so a slow cancel
+    // cannot hold up the unlink, and the unlink is retried, so a failed call cannot leave a
+    // zombie that keeps the session listed while nothing polls
+    const running = link.running
+    link.attempt += 1
+    link.on = false
+    link.abort?.abort()
+    relay.links.delete(link.sessionID)
+    await forget(link.sessionID) // closed on purpose: a reload must not link it again
+    relay.closing.add(link.sessionID) // a task already in flight that starts now is stopped too
+    if (running) {
+      link.stopped = true
+      void session.interrupt({ sessionID: link.sessionID }).catch(() => undefined)
+    }
+    let reply = await call(relay, link, '/claude/unlink', {})
+    for (let tries = 0; reply.status !== 204 && tries < 3; tries += 1) {
+      await pause(RETRY_MS)
+      reply = await call(relay, link, '/claude/unlink', {})
+    }
+    if (reply.status !== 204) {
+      // unlinked nowhere: link it again rather than strand it
+      relay.closing.delete(link.sessionID)
+      await tell(relay, link.sessionID, 'The voice link did not close; linking it again.', 'warning')
+      await connect(relay, link.sessionID)
+      return
+    }
+    setTimeout(() => relay.closing.delete(link.sessionID), CLOSE_MS)
   } else if (link.running) {
-    await session.interrupt({ sessionID: link.sessionID })
+    // not awaited: a slow cancel must not block the poll fetching the next command (a close
+    // queued behind it would leave the session linked after the operator heard it closed)
     link.stopped = true
+    void session.interrupt({ sessionID: link.sessionID }).catch(() => undefined)
   }
 }
 
@@ -185,6 +265,10 @@ async function watch(relay, events) {
   for await (const event of events) {
     const link = relay.links.get(event.data?.sessionID)
     if (link?.on) await observe(relay, link, event).catch(() => undefined)
+    else if (relay.closing.has(event.data?.sessionID) && event.type === 'session.execution.started') {
+      // the link is closed, but a task it took before closing started now: stop it at once
+      void relay.ctx.session.interrupt({ sessionID: event.data.sessionID }).catch(() => undefined)
+    }
   }
 }
 
@@ -200,6 +284,7 @@ async function observe(relay, link, { type, data }) {
   } else if (type === 'permission.asked') {
     await call(relay, link, '/claude/waiting', { action: `${data.action} ${clip(data.resources.join(' '), TARGET_CHARS)}`.trim() })
   } else if (type === 'session.deleted') {
+    await forget(link.sessionID)
     await stop(relay, link, '/claude/unlink')
   } else if (type.startsWith('session.execution.')) {
     const answer = { succeeded: link.text.trim(), interrupted: ABORTED, failed: FAILED }[type.split('.').at(-1)]

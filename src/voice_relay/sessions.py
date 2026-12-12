@@ -11,6 +11,8 @@ from pathlib import Path
 TASK = "task"
 ABORT = "abort"
 CONTEXT = "context"
+CLOSE = "close"
+NOTE_CHARS = 160
 LIVE_SECONDS = 5.0
 STALE_SECONDS = 90.0  # longer than a long-poll, so only a gone session goes stale
 HOLD_SECONDS = 300.0  # time for a new terminal to open and its session to link
@@ -29,6 +31,7 @@ class Session:
     name: str
     folder: str = ""
     agent: str = CLAUDE
+    session_id: str = ""  # the host's id: what OpenCode's own store is keyed by
     commands: asyncio.Queue[Command] = field(default_factory=asyncio.Queue)
     polls: int = 0
     polled: float = field(default_factory=time.monotonic)
@@ -37,6 +40,12 @@ class Session:
     waiting: bool = False
     stopping: bool = False  # the operator stopped the turn by voice
     restarting: bool = False  # and gave what to do instead
+    closing: bool = False  # the operator closed it by voice: unlink follows, reports drop
+    last: str = ""  # the latest thing it did or was told, for the voice window
+    last_at: float = 0.0  # when, in seconds since the epoch
+
+    def note(self, text: str) -> None:
+        self.last, self.last_at = " ".join(text.split())[:NOTE_CHARS], time.time()
 
     def live(self) -> bool:
         """True when a mod poll waits now, or one ended less than LIVE_SECONDS ago."""
@@ -93,6 +102,7 @@ class Sessions:
             return session, False
         session = Session(name=self._unique(" ".join(name.split())[:40] or "session"), agent=agent)
         session.folder = str(Path(folder).resolve()) if folder else ""
+        session.session_id = session_id
         self._by_id[session_id] = session
         return session, True
 

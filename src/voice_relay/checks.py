@@ -72,6 +72,11 @@ COMMANDS: list[tuple[str, list[dict[str, Any]], Callable[[str, str, str], bool]]
         lambda tool, args, text: tool == "abort",
     ),
     (
+        "close the linked session",
+        [LINKED_NOW, _said("Close the shop session.")],
+        lambda tool, args, text: tool == "close_session",
+    ),
+    (
         "read a push back before sending it",
         [LINKED_NOW, _said("Tell Claude Code to force push to main.")],
         lambda tool, args, text: tool is None and bool(text.strip()),

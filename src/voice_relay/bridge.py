@@ -4,6 +4,7 @@ news it hears. Progress waits for a quiet conversation and the narration interva
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,11 @@ from pipecat.pipeline.worker import PipelineWorker
 from pipecat.services.llm_service import FunctionCallParams, LLMService
 
 from . import settings, terminal
-from .sessions import ABORT, AGENTS, CLAUDE, OPENCODE, TASK, Session, Sessions
+from .context import Voice
+from .sessions import ABORT, AGENTS, CLAUDE, CLOSE, OPENCODE, TASK, Session, Sessions
+from .settings import CONFIG_DIR
+
+ROOTS_FILE = CONFIG_DIR / "projects.json"  # where linked or opened sessions found their folders
 
 DEVELOPER = "developer"
 ANSWER = "{agent} in {name} finished its turn. Its final text:\n\n{answer}"
@@ -44,12 +49,19 @@ SESSION = {
 SEND_TASK = FunctionSchema(
     name="send_task",
     description=(
-        "Sends what the operator said to one Claude Code or OpenCode session, as a quote. "
-        "Pass their words as said. Fix only speech recognition errors and drop filler "
-        "sounds such as uh and um. The answer arrives later as a developer message."
+        "Sends a message to one Claude Code or OpenCode session, as a quote. "
+        "For a task about the code, pass the operator's words as said, fixing only speech "
+        "recognition errors and filler sounds. When the operator asks you to explain something "
+        "to the session, brief it, or pass on a scenario, do not copy their words: shape a "
+        "clear briefing of your own, in order, keeping names exactly and marking what is "
+        "only believed as a hypothesis. The answer arrives later as a developer message."
     ),
     properties={
-        "text": {"type": "string", "description": "The operator's words."},
+        "text": {
+            "type": "string",
+            "description": "The operator's words, or the briefing you shaped when they asked you "
+            "to explain something to the session.",
+        },
         "session": SESSION,
     },
     required=["text"],
@@ -64,6 +76,21 @@ ABORT_TURN = FunctionSchema(
             "description": "What the operator wants instead, in their words, when they gave it. "
             "It goes to the session right after the stop.",
         },
+    },
+    required=[],
+)
+CLOSE_SESSION = FunctionSchema(
+    name="close_session",
+    description=(
+        "Closes one Claude Code or OpenCode session by voice: stops its running turn, then "
+        "unlinks it from the voice relay, so it polls no more and no task can reach it. The "
+        "terminal stays open and the conversation is kept; it can link again with "
+        "/voice-relay. This is not abort, which only stops the turn and keeps the link. "
+        'The result only means the close is queued, not done: say "closing", and say '
+        '"closed" only when a linked-sessions update no longer lists the session.'
+    ),
+    properties={
+        "session": SESSION,
     },
     required=[],
 )
@@ -93,7 +120,7 @@ OPEN_SESSION = FunctionSchema(
     },
     required=["folder"],
 )
-TOOLS = (SEND_TASK, ABORT_TURN, OPEN_SESSION)
+TOOLS = (SEND_TASK, ABORT_TURN, CLOSE_SESSION, OPEN_SESSION)
 
 
 class Bridge:
@@ -102,6 +129,8 @@ class Bridge:
     def __init__(self, *, interval: float) -> None:
         self.sessions = Sessions()
         self.interval = interval
+        self.context = Voice()  # the voice agent's own conversation: its context gauge
+        self._remembered = self._load_roots()  # where projects are, after every link has left
         self._worker: PipelineWorker | None = None
         self._progress: list[tuple[Session, str]] = []
         self._narrated = 0.0
@@ -114,6 +143,7 @@ class Bridge:
     def register(self, llm: LLMService[Any]) -> None:
         llm.register_function(SEND_TASK.name, self._send_task)
         llm.register_function(ABORT_TURN.name, self._abort)
+        llm.register_function(CLOSE_SESSION.name, self._close_session)
         llm.register_function(OPEN_SESSION.name, self._open_session)
 
     def attach(self, worker: PipelineWorker) -> None:
@@ -153,14 +183,33 @@ class Bridge:
         names = ", ".join(f"{session.agent} in {session.name}" for session in self.sessions.all())
         return LINKED.format(names=names or "none")
 
-    def state(self) -> list[dict[str, Any]]:
+    def state(
+        self, context: dict[str, dict[str, int] | None] | None = None
+    ) -> list[dict[str, Any]]:
+        """The sessions for the voice window, each with its context use when it was looked up."""
+        context = context or {}
         return [
-            {"name": session.name, "running": session.running, "waiting": session.waiting}
+            {
+                "name": session.name,
+                "agent": session.agent,
+                "folder": session.folder,
+                "running": session.running,
+                "waiting": session.waiting,
+                "last": session.last,
+                "last_at": session.last_at,
+                "context": (
+                    {"used": figure, "total": None}
+                    if (figure := context.get(session.session_id)) is not None
+                    else None
+                ),
+            }
             for session in self.sessions.all()
         ]
 
     async def link(self, session_id: str, name: str, folder: str, agent: str = CLAUDE) -> str:
         session, new = self.sessions.link(session_id, name, folder, agent)
+        if session.folder:
+            self._remember(Path(session.folder))
         if new and self._worker is not None:
             session.want_history()
             await self._append(self.linked_line(), run=False)
@@ -179,30 +228,47 @@ class Bridge:
         return linked
 
     async def unlink(self, session_id: str) -> None:
+        """Drops a session. A session that was closing is named aloud, since the operator waits
+        for that proof: this update, run through the model, is the only place it can come from."""
+        closing = session_id in self.sessions and self.sessions[session_id].closing
         if self.sessions.unlink(session_id):
-            await self._append(self.linked_line(), run=False)
+            await self._append(self.linked_line(), run=closing)
 
     def progress(self, session: Session, line: str) -> None:
+        if session.closing:
+            return
         session.running, session.waiting = True, False
+        session.note(line)
         self._progress.append((session, line))
         if self._narration is None or self._narration.done():
             self._narration = asyncio.create_task(self._narrate())
 
     async def history(self, session: Session, text: str) -> bool:
+        if session.closing:
+            return False
         return await self._append(
             HISTORY.format(agent=session.agent, name=session.name, history=text), run=False
         )
 
     async def typed(self, session: Session, text: str) -> bool:
+        if session.closing:
+            return False
         session.running = True
+        session.note(f"Typed: {text}")
         return await self._append(
             TYPED.format(agent=session.agent, name=session.name, text=text), run=False
         )
 
     async def answer(self, session: Session, text: str) -> bool:
+        if session.closing:  # the operator closed it and heard it confirmed: say nothing more
+            session.stopping = session.restarting = False
+            session.running, session.waiting = False, False
+            self._drop(session)
+            return True
         stopped, restarting = session.stopping and text == STOPPED, session.restarting
         session.stopping = session.restarting = False
         session.running, session.waiting = stopped and restarting, False  # the next task waits
+        session.note("Stopped." if stopped else text)
         self._drop(session)
         if stopped:  # the operator asked for it and heard it confirmed
             return True
@@ -211,7 +277,10 @@ class Bridge:
         )
 
     async def waiting(self, session: Session, action: str) -> bool:
+        if session.closing:
+            return True
         session.waiting = True
+        session.note(f"Waits for approval: {action}")
         self._drop(session)
         return await self._append(
             WAITING.format(agent=session.agent, name=session.name, action=action)
@@ -222,8 +291,13 @@ class Bridge:
         if isinstance(found, str):
             await params.result_callback(f"not sent: {found}")
             return
+        if found.closing:
+            await params.result_callback(f"not sent: {found.name} is closing")
+            return
         busy, found.running = found.running, True
-        found.send(TASK, QUOTE.format(text=str(params.arguments.get("text", ""))))
+        text = str(params.arguments.get("text", ""))
+        found.note(f"Task: {text}")
+        found.send(TASK, QUOTE.format(text=text))
         after = f", {found.agent} starts it after the current turn" if busy else ""
         await params.result_callback(f"sent to {found.name}{after}")
 
@@ -232,14 +306,49 @@ class Bridge:
         if isinstance(found, str):
             await params.result_callback(f"not sent: {found}")
             return
-        found.stopping = True
-        found.send(ABORT)
+        if found.closing:
+            await params.result_callback(f"not sent: {found.name} is closing")
+            return
         then = str(params.arguments.get("then") or "").strip()
-        if then:
-            found.running = found.restarting = True
-            found.send(TASK, QUOTE.format(text=then))
+        self.abort(found, then)
         sent = ", and the new instructions after it" if then else ""
         await params.result_callback(f"abort sent to {found.name}{sent}")
+
+    def abort(self, session: Session, then: str = "") -> None:
+        """Stops the session's turn, by voice or from the voice window, then sends `then` if
+        given."""
+        session.stopping = True
+        session.send(ABORT)
+        if then:
+            session.running = session.restarting = True
+            session.send(TASK, QUOTE.format(text=then))
+
+    async def _close_session(self, params: FunctionCallParams) -> None:
+        found = self.sessions.find(str(params.arguments.get("session") or ""))
+        if isinstance(found, str):
+            await params.result_callback(f"not closed: {found}")
+            return
+        await self.close(found)
+        await params.result_callback(f"close sent to {found.name}: its turn stops, then it unlinks")
+
+    async def close(self, session: Session) -> None:
+        """Closes the session's link: the client unlinks at once, then stops its running turn like
+        the voice window's Stop button; the terminal stays open. Only CLOSE is queued, never an
+        abort ahead of it: a poll loop that awaits a slow turn-cancel before fetching the next
+        command would leave the session linked while the operator already heard it closed. A
+        repeat close re-queues CLOSE, unless no client polls any more: then the link is dropped
+        here, since no unlink can arrive."""
+        if session.closing:
+            if session.live():
+                session.send(CLOSE)
+            else:
+                await self.unlink(session.session_id)
+            return
+        session.closing = True
+        session.stopping = True
+        session.send(CLOSE)
+        session.running, session.waiting = False, False
+        self._drop(session)
 
     async def _open_session(self, params: FunctionCallParams) -> None:
         name = str(params.arguments.get("folder") or "")
@@ -251,6 +360,7 @@ class Bridge:
             await params.result_callback(f"not opened: {folder}")
             return
         command = settings.environment().get("VOICE_RELAY_TERMINAL", "").strip()
+        self._remember(folder)
         quoted = QUOTE.format(text=task) if task else ""
         try:
             if agent == OPENCODE:
@@ -282,7 +392,31 @@ class Bridge:
     def _roots(self) -> list[Path]:
         projects = settings.environment().get("VOICE_RELAY_PROJECTS", "").strip()
         roots = [Path(projects).expanduser()] if projects else []
-        return roots + [folder.parent for folder in self.sessions.folders()]
+        remembered = [Path(folder) for folder in sorted(self._remembered)]
+        roots += remembered + [folder.parent for folder in self.sessions.folders()]
+        found: dict[Path, None] = {}
+        for root in roots:  # same folder from two sources counts once
+            found[root.resolve()] = None
+        return list(found)
+
+    def _remember(self, folder: Path) -> None:
+        """Remembers where the projects are, so open_session works with no session linked."""
+        parent = str(folder.resolve().parent)
+        if parent in self._remembered:
+            return
+        self._remembered.add(parent)
+        try:
+            ROOTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            ROOTS_FILE.write_text(json.dumps(sorted(self._remembered)), encoding="utf-8")
+        except OSError:
+            pass  # a lost memory costs one question, not the action
+
+    def _load_roots(self) -> set[str]:
+        try:
+            rows = json.loads(ROOTS_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return set()
+        return {str(row) for row in rows if isinstance(row, str)}
 
     async def _narrate(self) -> None:
         await asyncio.sleep(max(0.0, self._narrated + self.interval - time.monotonic()))

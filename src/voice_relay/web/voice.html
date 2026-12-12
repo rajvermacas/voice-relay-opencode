@@ -60,6 +60,21 @@ a { color: var(--wa-color-brand-on-quiet, var(--brand)); }
 .code::part(input) { font-family: var(--wa-font-family-code); font-size: var(--wa-font-size-s); }
 
 #talk { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 18px; }
+.side { display: flex; flex-direction: column; gap: 18px; min-height: 0; }
+#tip { flex: none; }
+/* A wide window: the microphone and sessions in a narrow column on the left, the conversation
+   filling the rest. A narrow one keeps them stacked. */
+@media (min-width: 820px) {
+  main:has(#talk:not(.hidden)) { max-width: none; }
+  #talk { display: grid; grid-template-columns: 300px 1fr; grid-template-rows: auto 1fr; gap: 0 24px; }
+  #tip { grid-column: 1 / -1; margin-bottom: 12px; }
+  .side { grid-row: 2; overflow-y: auto; padding-right: 4px; }
+  .side .stage { padding-top: 4px; }
+  .side .mic { width: 88px; height: 88px; }
+  .side .mic svg { width: 36px; height: 36px; }
+  .log-wrap { grid-row: 2; min-height: 0; border-left: 1px solid var(--wa-color-surface-border); padding-left: 24px; }
+  .line { max-width: min(72ch, 80%); }
+}
 .stage { display: grid; justify-items: center; gap: 10px; padding: 14px 0 4px; }
 .mic {
   width: 112px; height: 112px; border-radius: 50%; border: 0; cursor: pointer; display: grid; place-items: center;
@@ -83,9 +98,21 @@ a { color: var(--wa-color-brand-on-quiet, var(--brand)); }
 
 h2 { margin: 0 0 6px; font-size: var(--wa-font-size-xs); text-transform: uppercase; letter-spacing: .06em; color: var(--wa-color-text-quiet); }
 .sessions { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
-.sessions li { margin: 0; display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: var(--wa-border-radius-m); background: var(--wa-color-surface-lowered); font-size: var(--wa-font-size-s); }
-.sessions .name { font-weight: var(--wa-font-weight-semibold); }
-.sessions .doing { margin-left: auto; color: var(--wa-color-text-quiet); }
+.sessions li { margin: 0; display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 4px 10px; padding: 9px 11px; border-radius: var(--wa-border-radius-m); background: var(--wa-color-surface-lowered); font-size: var(--wa-font-size-s); }
+.sessions li.empty { display: block; background: none; padding: 0; }
+.sessions .head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.sessions .name { font-weight: var(--wa-font-weight-semibold); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sessions .doing { color: var(--wa-color-text-quiet); }
+.sessions .last { grid-column: 2 / -1; color: var(--wa-color-text-quiet); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sessions .card-actions { grid-column: 2 / -1; display: flex; gap: 6px; }
+.context { font: inherit; font-size: var(--wa-font-size-2xs, 11px); color: var(--wa-color-text-quiet); white-space: nowrap; }
+.context .bar { display: inline-block; width: 46px; height: 5px; margin-right: 6px; border-radius: 999px; vertical-align: middle; background: color-mix(in srgb, currentColor 18%, transparent); overflow: hidden; }
+.context .bar i { display: block; height: 100%; border-radius: inherit; background: currentColor; }
+.context.warn { color: var(--wa-color-warning-on-quiet, #92400e); }
+.context.full { color: var(--wa-color-danger-on-quiet, #991b1b); }
+.badge { flex: none; font-size: var(--wa-font-size-2xs, 11px); padding: 1px 7px; border-radius: 999px; background: var(--wa-color-brand-fill-quiet, #eef0ff); color: var(--wa-color-brand-on-quiet, #3730a3); }
+.badge.opencode { background: var(--wa-color-success-fill-quiet, #e7f7ee); color: var(--wa-color-success-on-quiet, #166534); }
+.when { color: var(--wa-color-text-quiet); }
 .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--idle); flex: none; }
 .dot.working { background: var(--working); }
 .dot.waiting { background: var(--waiting); }
@@ -97,6 +124,24 @@ li.waiting { outline: 1px solid var(--waiting); }
 .line { max-width: 88%; padding: 7px 11px; border-radius: 14px; font-size: var(--wa-font-size-s); line-height: 1.4; }
 .line.you { align-self: flex-end; background: var(--wa-color-brand-fill-quiet, #eef0ff); color: var(--wa-color-brand-on-quiet, #3730a3); border-bottom-right-radius: 4px; }
 .line.agent { align-self: flex-start; background: var(--wa-color-surface-lowered); border-bottom-left-radius: 4px; }
+.line.typed:not(:has(time))::before { content: "⌨ "; opacity: .7; }
+.line.typed time::after { content: " · typed"; }
+.log-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.log-head h2 { margin: 0; }
+.past-wrap { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+.past { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.past li { margin: 0; }
+.past button { width: 100%; text-align: left; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; padding: 7px 10px; border-radius: var(--wa-border-radius-m); display: grid; gap: 1px; justify-items: start; justify-content: stretch; }
+.past button:hover { background: var(--wa-color-neutral-fill-quiet); }
+.past button[aria-current="true"] { background: var(--wa-color-brand-fill-quiet, #eef0ff); }
+.past .title { font-size: var(--wa-font-size-s); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.past .when { font-size: var(--wa-font-size-xs); }
+.past .empty { padding: 4px 10px; color: var(--wa-color-text-quiet); font-size: var(--wa-font-size-s); }
+#past-log { gap: 4px; }
+.day { align-self: center; margin: 8px 0 2px; font-size: var(--wa-font-size-xs); color: var(--wa-color-text-quiet); }
+.line time { display: block; font-size: var(--wa-font-size-2xs, 11px); opacity: .65; }
+#type { display: flex; gap: 6px; margin-top: 8px; }
+#type wa-input { flex: 1; }
 </style>
 </head>
 <body>
@@ -138,6 +183,7 @@ li.waiting { outline: 1px solid var(--waiting); }
         <button class="gear" id="tip-close" aria-label="Close the tip" title="Close">✕</button>
       </div>
     </wa-callout>
+    <aside class="side">
     <div class="stage">
       <button class="mic" id="mic" data-state="off" aria-label="Connect">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -149,12 +195,28 @@ li.waiting { outline: 1px solid var(--waiting); }
       <wa-button id="sound" class="hidden" size="s" variant="brand" appearance="outlined">Turn on sound</wa-button>
     </div>
     <div>
-      <h2>Claude Code sessions</h2>
+      <h2>Sessions</h2>
       <ul class="sessions" id="sessions"></ul>
     </div>
+    <div class="past-wrap">
+      <h2>History</h2>
+      <wa-input id="search" size="s" placeholder="Search what was said" with-clear aria-label="Search the history"></wa-input>
+      <ul class="past" id="past"></ul>
+    </div>
+    </aside>
     <div class="log-wrap">
-      <h2>Conversation</h2>
+      <div class="log-head">
+        <h2 id="log-title">Conversation</h2>
+        <wa-button id="live" class="hidden" size="s" appearance="plain">Back to the live conversation</wa-button>
+        <span class="context" id="voice-context" hidden title="The voice agent's own conversation"></span>
+        <wa-button id="new" size="s" appearance="outlined">New conversation</wa-button>
+      </div>
       <div class="log" id="log" aria-live="polite"></div>
+      <div class="log hidden" id="past-log"></div>
+      <form id="type">
+        <wa-input id="typed" size="s" placeholder="Type to the voice agent" aria-label="Type to the voice agent" autocomplete="off"></wa-input>
+        <wa-button id="send" type="submit" size="s" variant="brand">Send</wa-button>
+      </form>
     </div>
   </section>
 </main>
@@ -178,6 +240,7 @@ const WHERE = [["api", "API"], ["local", "This computer"], ["server", "Your serv
 const DEFAULT = "__default__";  // wa-select needs a non-empty value for the provider default
 const LANGUAGE_NAMES = new Intl.DisplayNames(["en"], { type: "language" });
 const DOING = { working: "works", waiting: "waits for your OK", idle: "idle" };
+const AGO = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
 const KEPT_LINES = 80;
 const $ = id => document.getElementById(id);
 const audio = new Audio();
@@ -506,7 +569,7 @@ async function connect() {
       onBotOutput(data) {  // one message per segment when new, more as its words are spoken
         if ((data.spoken_status ?? "new") === "new" && data.aggregated_by !== "word" && data.text.trim()) say("agent", data.text);
       },
-      onBotStartedSpeaking() { speaking = true; show(); },
+      onBotStartedSpeaking() { speaking = true; spokeAt = Date.now(); show(); },
       onBotStoppedSpeaking() { speaking = false; lastAgent = null; show(); },
       onDisconnected() { client = null; connected = false; speaking = false; show(); },
     },
@@ -536,13 +599,15 @@ function show(phase) {
   if (now !== "off") $("hint").textContent = hint;
 }
 
-function say(who, text) {
+function say(who, text, typed = false) {
+  if (opened !== null) showPast(null);  // something new was said: back to the live conversation
   const log = $("log"), last = log.lastElementChild;
-  // recognition cuts one sentence into pieces: the operator's lines in a row stay one bubble
-  const joined = who === "agent" ? lastAgent : last?.classList.contains("you") && who === "you" ? last : null;
+  // recognition cuts one sentence into pieces: the operator's spoken lines in a row stay one bubble
+  const spoken = last?.classList.contains("you") && !last.classList.contains("typed");
+  const joined = who === "agent" ? lastAgent : who === "you" && !typed && spoken ? last : null;
   if (joined) joined.textContent += ` ${text.trim()}`;
   else {
-    const line = el("div", { class: `line ${who}`, text: text.trim() });
+    const line = el("div", { class: `line ${who}${typed ? " typed" : ""}`, text: text.trim() });
     log.append(line);
     lastAgent = who === "agent" ? line : null;
     while (log.children.length > KEPT_LINES) log.firstElementChild.remove();
@@ -550,21 +615,183 @@ function say(who, text) {
   log.scrollTop = log.scrollHeight;
 }
 
+function ago(seconds) {
+  const gone = Math.round(Date.now() / 1000 - seconds);
+  if (gone < 45) return "just now";
+  if (gone < 3600) return AGO.format(-Math.round(gone / 60), "minute");
+  if (gone < 86400) return AGO.format(-Math.round(gone / 3600), "hour");
+  return AGO.format(-Math.round(gone / 86400), "day");
+}
+
 function renderSessions(sessions) {
   if (!sessions.length) {
-    $("sessions").replaceChildren(el("li", { class: "empty", text: "No session linked. Run /voice-relay in Claude Code." }));
+    $("sessions").replaceChildren(el("li", { class: "empty", text: "No session linked. Run /voice-relay in Claude Code or OpenCode." }));
     return;
   }
   $("sessions").replaceChildren(...sessions.map(session => {
     const doing = session.waiting ? "waiting" : session.running ? "working" : "idle";
-    return el("li", { class: doing }, el("span", { class: `dot ${doing}` }), el("span", { class: "name", text: session.name }), el("span", { class: "doing", text: DOING[doing] }));
+    const busy = doing !== "idle";
+    return el("li", { class: doing, title: session.folder },
+      el("span", { class: `dot ${doing}` }),
+      el("span", { class: "head" }, el("span", { class: "name", text: session.name }),
+        el("span", { class: `badge ${session.agent === "OpenCode" ? "opencode" : "claude"}`, text: session.agent })),
+      el("span", { class: "doing", text: DOING[doing] }),
+      session.last && el("span", { class: "last" }, session.last_at && el("span", { class: "when", text: `${ago(session.last_at)} · ` }), session.last),
+      session.context != null && contextGauge(session.context),
+      el("span", { class: "card-actions" },
+        el("wa-button", { size: "s", appearance: "outlined", text: "Message", onclick: () => address(session.name) }),
+        busy && el("wa-button", { size: "s", appearance: "outlined", variant: "danger", text: "Stop", onclick: event => stopTurn(event.currentTarget, session.name) }),
+        el("wa-button", { size: "s", appearance: "outlined", text: "Close", onclick: event => closeSession(event.currentTarget, session.name) })));
   }));
 }
+
+function address(name) {
+  showPast(null);
+  $("typed").value = `Tell ${name} to `;
+  $("typed").focus();
+}
+
+/** How much of a context is used: "12k / 40k" with a bar when the total is known, else "60k used". */
+const SUMMARIZED_AT = 200000;  // services.CONTEXT_TOKENS: older voice messages are summarized past this
+function contextGauge({ used, total }) {
+  const share = total ? Math.min(used / total, 1) : 0;
+  const worn = total && share >= 0.9 ? "full" : total && share >= 0.7 ? "warn" : "";
+  return el("span", { class: `context ${worn}`.trim(), title: total ? `${used.toLocaleString()} of ${total.toLocaleString()} tokens used` : `${used.toLocaleString()} tokens used` },
+    total ? el("span", { class: "bar" }, el("i", { style: `width: ${Math.round(share * 100)}%` })) : null,
+    total ? `${short(used)} / ${short(total)}` : `${short(used)} used`);
+}
+
+function short(tokens) {
+  return tokens >= 1000 ? `${(tokens / 1000).toFixed(tokens >= 10_000 ? 0 : 1)}k` : String(tokens);
+}
+
+function renderVoiceContext(context) {
+  const chip = $("voice-context");
+  if (!context) { chip.hidden = true; return; }
+  const left = Math.max(context.total - context.used, 0);
+  chip.hidden = false;
+  chip.textContent = `voice ~${short(context.used)} / ${short(context.total)} · ${short(left)} left`;
+  chip.className = `context ${context.used / context.total >= 0.9 ? "full" : context.used / context.total >= 0.7 ? "warn" : ""}`.trim();
+  chip.title = `The voice agent's conversation: about ${context.used.toLocaleString()} of ${context.total.toLocaleString()} tokens used (an estimate). Older messages are summarized past ${short(SUMMARIZED_AT)}.`;
+}
+
+async function stopTurn(button, name) {
+  button.loading = true;
+  await desktopApi("/desktop/stop", { name }).catch(error => { $("hint").textContent = error.message; });
+  button.loading = false;
+}
+
+async function closeSession(button, name) {
+  button.loading = true;
+  await desktopApi("/desktop/close", { name }).catch(error => { $("hint").textContent = error.message; });
+  button.loading = false;
+}
+
+/* Typing to the voice agent: the text goes in as the operator's turn, and the answer is spoken. */
+
+$("type").addEventListener("submit", event => {
+  event.preventDefault();
+  const text = $("typed").value.trim();
+  if (!text) return;
+  if (!connected || !client) { $("hint").textContent = "Connect first: tap the microphone."; return; }
+  client.sendText(text, { run_immediately: true, audio_response: true });
+  showPast(null);
+  say("you", text, true);
+  lastAgent = null;
+  $("typed").value = "";
+});
+
+/* History: earlier voice conversations in the sidebar, newest first; one opens in the main pane. */
+
+let searching, opened = null;
+
+function day(seconds) {
+  const date = new Date(seconds * 1000), today = new Date();
+  const days = Math.round((new Date(today.toDateString()) - new Date(date.toDateString())) / 86400000);
+  return days === 0 ? "Today" : days === 1 ? "Yesterday" : date.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+}
+
+const clock = seconds => new Date(seconds * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+
+let live = null, synced = -1, spokeAt = 0;
+const SPEAKING_MS = 20000;  // a missed "stopped speaking" event must not stop the redraws for good
+
+async function loadHistory() {
+  const query = ($("search").value || "").trim();
+  const { conversations } = await desktopApi(`/desktop/history?q=${encodeURIComponent(query)}`)
+    .catch(error => { $("hint").textContent = error.message; return { conversations: [] }; });
+  const items = conversations.map(c => el("li", {},
+    el("button", { "aria-current": c.id === opened ? "true" : false, onclick: () => openPast(c) },
+      el("span", { class: "title", text: c.title }),
+      el("span", { class: "when", text: `${c.id === live ? "Now · " : ""}${day(c.started)}, ${clock(c.started)} · ${c.lines} lines` }))));
+  const empty = query ? `Nothing said matches “${query}”.` : "Conversations show up here once you talk.";
+  $("past").replaceChildren(...(items.length ? items : [el("li", { class: "empty", text: empty })]));
+}
+
+/* The live pane follows the server's saved conversation: speech events draw text at once, and
+   every poll redraws from what the server saved when it has more, so a missed event, a reload
+   or a reconnect never leaves the pane behind. Not while the agent speaks: its answer is still
+   being drawn. */
+async function syncLive(conversation, said) {
+  const busy = speaking && Date.now() - spokeAt < SPEAKING_MS;
+  if (conversation === undefined || busy || (conversation === live && said === synced)) return;
+  const fresh = conversation !== live;
+  const { lines } = said ? await desktopApi(`/desktop/history/${conversation}`).catch(() => ({ lines: null })) : { lines: [] };
+  if (!lines) return;
+  live = conversation; synced = said;
+  $("log").replaceChildren(...lines.slice(-KEPT_LINES).map(line => el("div", { class: `line ${line.who}${line.typed ? " typed" : ""}`, text: line.text })));
+  lastAgent = null;
+  $("log").scrollTop = $("log").scrollHeight;
+  if (fresh) loadHistory();
+}
+
+async function openPast(conversation) {
+  if (conversation.id === live) return showPast(null);  // the conversation going on now: the live pane
+  const { lines } = await desktopApi(`/desktop/history/${conversation.id}`);
+  opened = conversation.id;
+  $("past-log").replaceChildren(...lines.map(line =>
+    el("div", { class: `line ${line.who}${line.typed ? " typed" : ""}` }, el("time", { text: clock(line.at) }), line.text)));
+  showPast(`${day(conversation.started)}, ${clock(conversation.started)}`);
+  $("past-log").scrollTop = $("past-log").scrollHeight;
+  loadHistory();
+}
+
+function showPast(title) {
+  if (!title) opened = null;
+  $("past-log").classList.toggle("hidden", !title);
+  $("log").classList.toggle("hidden", !!title);
+  $("live").classList.toggle("hidden", !title);
+  $("new").classList.toggle("hidden", !!title);
+  $("log-title").textContent = title || "Conversation";
+  if (!title) loadHistory();
+}
+
+$("live").addEventListener("click", () => showPast(null));
+
+/* A fresh thread: the server starts a new conversation, and reloading reconnects the voice link,
+   so the voice agent starts with a clean memory. The old one stays in History. (The client cannot
+   connect again in place; a reload is how this page reconnects, as after a settings change.) */
+$("new").addEventListener("click", async () => {
+  $("new").loading = true;
+  try {
+    await desktopApi("/desktop/new", {});
+    location.reload();
+  } catch (error) {
+    $("hint").textContent = error.message;
+    $("new").loading = false;
+  }
+});
+$("search").addEventListener("input", () => { clearTimeout(searching); searching = setTimeout(loadHistory, 250); });
+$("search").addEventListener("wa-clear", loadHistory);
+setInterval(() => { if (!document.hidden) loadHistory(); }, 15000);
+loadHistory();
 
 async function poll() {
   try {
     const now = await desktopApi("/desktop/state");
     renderSessions(now.sessions);
+    renderVoiceContext(now.context);
+    syncLive(now.conversation, now.said);
     if (now.muted !== muted) { muted = now.muted; show(); }
     const saved = config !== undefined && now.config !== config;  // in the settings page or the file
     config = now.config;
@@ -587,7 +814,7 @@ $("back").addEventListener("click", event => { event.preventDefault(); $("setup"
 addEventListener("pagehide", () => client?.disconnect());
 if (new URLSearchParams(location.search).has("window") && outerWidth > 600) resizeTo(460, 860);
 
-await Promise.all(["wa-button"].map(tag => customElements.whenDefined(tag)));
+await Promise.all(["wa-button", "wa-input"].map(tag => customElements.whenDefined(tag)));
 state = await api("/settings/state");
 if (state.problems.length) await showSetup();
 else { $("talk").classList.remove("hidden"); connect(); }

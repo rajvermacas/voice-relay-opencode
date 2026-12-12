@@ -8,10 +8,12 @@ function setup(on: any, replies: Reply[], env: Record<string, string> = {}) {
   const opened: string[] = []
   const linked: string[] = []
   const calls: string[] = []
-  const state = { up: false, id: 'session-1' }
+  const aborts: string[] = []
+  const state = { up: false, id: 'session-1', hangAbort: false }
 
   on('session.start', () => ({ cwd: '/work/shop' }))
   on('session.end', ($: any, e: any) => ({ sessionId: e.sessionId }))
+  on('turn.start', ($: any, e: any) => ({ turnId: e.turnId }))
   on('command.register', ($: any, e: any) => ({ value: { command: e.name } }))
   on('ui.status', () => ({ value: undefined }))
   on('env.get', ($: any, e: any) => ({ value: env[e.name] ?? '/home/op' }))
@@ -22,6 +24,10 @@ function setup(on: any, replies: Reply[], env: Record<string, string> = {}) {
     started.push({ argv: e.argv, env: e.init?.env })
     state.up = true
     return { value: { exitCode: 0, stdout: 'started', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('turn.abort', ($: any, e: any) => {
+    aborts.push(e.turnId)
+    return state.hangAbort ? new Promise(() => undefined) : { value: undefined }
   })
   on('prompt.submit', ($: any, e: any) => {
     submitted.push({ text: e.text, asUser: e.origin.kind === 'plugin' ? e.origin.asUser : undefined })
@@ -46,7 +52,7 @@ function setup(on: any, replies: Reply[], env: Record<string, string> = {}) {
     const next = path === '/claude/next' ? (replies.shift() ?? { status: 503, text: '' }) : { status: 204, text: '' }
     return reply(next.status, next.text)
   })
-  return { started, submitted, opened, linked, calls, state }
+  return { started, submitted, opened, linked, calls, aborts, state }
 }
 
 function command(args: string) {
@@ -104,6 +110,44 @@ test('after /clear the link ends, and /voice-relay links the new session id', { 
   ])
   await $.command.run(command('off'))
   await clock.settle()
+})
+
+test('a voice close stops polling and unlinks, and the session does not link again', { options: { port: 7999 } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const stop = { status: 200, text: JSON.stringify({ kind: 'abort', text: '' }) }
+  const close = { status: 200, text: JSON.stringify({ kind: 'close', text: '' }) }
+  const run = setup(on, [stop, close])
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work/shop' })
+  await $.command.run(command(''))
+  await clock.advance(2000)
+  await clock.settle()
+  await clock.advance(10000)
+  await clock.settle()
+  expect(run.calls.filter(call => /link/.test(call))).toEqual([
+    '/claude/link session-1',
+    '/claude/unlink session-1',
+  ])
+})
+
+test('a close unlinks even while the running turn is slow to abort', { options: { port: 7999 } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const abort = { status: 200, text: JSON.stringify({ kind: 'abort', text: '' }) }
+  const close = { status: 200, text: JSON.stringify({ kind: 'close', text: '' }) }
+  const run = setup(on, [abort, close])
+  run.state.hangAbort = true // the turn takes a long time to cancel: abort never resolves
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work/shop' })
+  await $.command.run(command(''))
+  await $.turn.start({ turnId: 'turn-1' } as any)
+  await clock.advance(2000)
+  await clock.settle()
+  expect(run.aborts).toEqual(['turn-1'])
+  expect(run.calls.filter(call => /link/.test(call))).toEqual([
+    '/claude/link session-1',
+    '/claude/unlink session-1',
+  ])
+  await clock.advance(10000)
+  await clock.settle()
+  expect(run.linked).toEqual(['shop /work/shop']) // linked once, never relinked
 })
 
 test('a session started with VOICE_RELAY_LINK=1 links with no command', { options: { port: 7999 } }, async ($, on) => {

@@ -14,6 +14,8 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import desktop, settings
 from .bridge import Bridge
+from .context import used as context_used
+from .history import History
 from .processors import Microphone
 from .sessions import AGENTS, CLAUDE, Session
 
@@ -47,7 +49,14 @@ class LocalOnly:
 
 
 def mount(
-    app: FastAPI, *, bridge: Bridge, microphone: Microphone, token: str, port: int, poll: float
+    app: FastAPI,
+    *,
+    bridge: Bridge,
+    microphone: Microphone,
+    history: History,
+    token: str,
+    port: int,
+    poll: float,
 ) -> None:
     """Adds the guard, the mod routes under /claude and the tray routes under /desktop."""
     app.add_middleware(LocalOnly, port=port)
@@ -127,13 +136,25 @@ def mount(
     @app.get("/desktop/state")
     async def state(request: Request) -> Response:
         authorize(request)
+        sessions = bridge.sessions.all()
+        found = await asyncio.gather(
+            *(asyncio.to_thread(context_used, session) for session in sessions)
+        )
+        use = {
+            session.session_id: figure
+            for session, figure in zip(sessions, found, strict=True)
+            if figure is not None
+        }
         return JSONResponse(
             {
                 "voice": bridge.voice(),
                 "muted": microphone.muted,
-                "sessions": bridge.state(),
+                "sessions": bridge.state(use),
+                "context": bridge.context.state(),
                 "problems": len(settings.problems()),
                 "config": settings.version(),
+                "conversation": history.current,
+                "said": history.said,
             }
         )
 
@@ -152,6 +173,46 @@ def mount(
                 return Response(status_code=204)
             shown[0] = time.monotonic()
         desktop.show(f"http://{settings.HOST}:{port}{PAGES[page]}", window=page == "client")
+        return Response(status_code=204)
+
+    @app.get("/desktop/history")
+    async def saved_history(request: Request, q: str = "") -> Response:
+        """The saved conversations, newest first, for the voice window's sidebar."""
+        authorize(request)
+        return JSONResponse({"conversations": history.conversations(q)})
+
+    @app.get("/desktop/history/{conversation}")
+    async def saved_conversation(request: Request, conversation: float) -> Response:
+        """One saved conversation, oldest line first."""
+        authorize(request)
+        return JSONResponse({"lines": history.lines(conversation)})
+
+    @app.post("/desktop/new")
+    async def new_conversation(request: Request) -> Response:
+        """The New conversation button: a fresh thread, and the voice agent's memory with it once
+        the window reconnects."""
+        authorize(request)
+        history.fresh()
+        return Response(status_code=204)
+
+    @app.post("/desktop/stop")
+    async def stop_turn(request: Request) -> Response:
+        """The Stop button on a session card in the voice window."""
+        authorize(request)
+        found = bridge.sessions.find(_text(await _body(request), "name"))
+        if isinstance(found, str):
+            raise HTTPException(409, found)
+        bridge.abort(found)
+        return Response(status_code=204)
+
+    @app.post("/desktop/close")
+    async def close_session(request: Request) -> Response:
+        """The Close button on a session card in the voice window: stop its turn, then unlink it."""
+        authorize(request)
+        found = bridge.sessions.find(_text(await _body(request), "name"))
+        if isinstance(found, str):
+            raise HTTPException(409, found)
+        await bridge.close(found)
         return Response(status_code=204)
 
     @app.post("/desktop/mute")

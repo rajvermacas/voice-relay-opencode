@@ -76,8 +76,10 @@ Next times, `/voice-relay` opens the window, and it connects by itself.
 | "Pull up my research session from yesterday." | A terminal opens with Claude Code and its last conversation in that folder. |
 | "Open a new session in habit tracker." | A terminal opens with a new Claude Code session there. It links by itself. |
 | "Ask research whether SQLite still works for phone sync." | The question goes to that session only. You hear the answer in a sentence or two. |
+| "Explain to OpenCode what just happened, and ask it to find the bug." | The agent shapes a short briefing of its own — what happened, what is sure, what is only a guess, what to do — instead of copying your words. |
 | "In api, run the tests, but don't fix anything." | Claude Code gets your words as you said them, limits included. |
 | "Actually, stop that. Use only the standard library, then carry on." | The running turn stops, and the new instructions go in the same step. |
+| "Close the api session." | Its turn stops, then it unlinks from voice relay. A config change that reloads the OpenCode plugin links its sessions again by itself. The terminal stays open; say `/voice-relay` there to link it again. The Close button on its card in the voice window does the same. The agent says "Closing" at once and "Closed" only once the linked sessions no longer list it. |
 | "Read me the full answer." | The agent reads Claude Code's last answer in full. |
 | "Commit it." | "I'll send: commit it, in habit-tracker. Go ahead?" It sends after your yes. |
 
@@ -109,6 +111,8 @@ Next times, `/voice-relay` opens the window, and it connects by itself.
 
 Next times, the voice window connects by itself and shows the linked sessions, what each one does, and the conversation. Tap the microphone to mute. The gear opens the three parts again. If the window does not open by itself, open http://127.0.0.1:7860/voice.
 
+The conversation header shows about how much of the voice agent's own context is used out of its window, and how much is left. The window is the model's real size: the setting `VOICE_RELAY_LLM_WINDOW`, the size the server reports, or a known size, and never less than 200k. Older voice messages are summarized past 200k (`CONTEXT_TOKENS`). Each session card shows how many context tokens that session's last request carried, for OpenCode, whose local store keeps the figure; Claude Code sessions show none, since its mod API exposes no usage.
+
 ### Several sessions
 
 Run `/voice-relay` in each session you want to talk to. Each session links under its folder name, for example `shop` and `api`. Name the session when you speak: "in api, run the tests". With one session linked, no name is needed. If the agent cannot tell which session you mean, it asks.
@@ -119,7 +123,7 @@ Say "open a new session in api" and the agent opens a terminal window with Claud
 - The terminal is Terminal (or your handler for `.command` files) on macOS, a console window on Windows, and `x-terminal-emulator`, GNOME Terminal, Konsole or xterm on Linux.
 - On macOS and Linux, set `VOICE_RELAY_TERMINAL` to use another terminal: a command that runs its last argument with `sh -c`, for example `kitty` or `wezterm start --`.
 
-The voice server runs on its own, so closing the session that started it does not stop it. It stops after 10 minutes with no linked session and no voice window, or on `/voice-relay quit`.
+The voice server runs on its own, so closing the session that started it does not stop it. It stops after 10 minutes with no linked session and no voice window, or on `/voice-relay quit`. An OpenCode session links again by itself after its plugin reloads, and `/voice-relay off` is what keeps it unlinked.
 
 ### Tray
 
@@ -176,7 +180,8 @@ The settings page lists the voices of the provider with samples and the OpenRout
 | Voice | `VOICE_RELAY_TTS_VOICE` | provider voice id | provider default |
 | Speech speed | `VOICE_RELAY_TTS_SPEED` | `0.7` to `1.2` | `1.0` |
 | Progress interval | `VOICE_RELAY_NARRATION_SECONDS` | `10` to `300` | `30` |
-| Projects folder | `VOICE_RELAY_PROJECTS` | a folder with your projects | none |
+| Projects folder | `VOICE_RELAY_PROJECTS` | a folder with your projects | the folders of linked and earlier sessions |
+| LLM context window | `VOICE_RELAY_LLM_WINDOW` | tokens, for the context gauge of the voice agent | the server's size, a known size, else 200000 |
 | Terminal | `VOICE_RELAY_TERMINAL` | a terminal command, macOS and Linux | the system terminal |
 
 Keys: `ASSEMBLYAI_API_KEY`, `DEEPGRAM_API_KEY`, `CARTESIA_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, `GROQ_API_KEY`, `ELEVENLABS_API_KEY`. Shell environment variables work too.
@@ -269,7 +274,7 @@ voice window ── WebRTC ── voice server (pipecat) ───┤
 ```
 
 - The plugin contains a Claude Code [mod](https://code.claude.com/docs/en/plugins/mods/overview) and a [pipecat](https://github.com/pipecat-ai/pipecat) voice server.
-- The voice LLM has three tools: `send_task`, `abort` with optional new instructions, and `open_session`. The mod in each linked session long-polls the server and submits each task to Claude Code as your prompt.
+- The voice LLM has four tools: `send_task`, `abort` with optional new instructions, `close_session`, and `open_session`. The mod in each linked session long-polls the server and submits each task to Claude Code as your prompt. `close_session` stops the turn like `abort`, then ends the link: the mod stops polling and unlinks, and the terminal stays open.
 - `/voice-relay` runs `voice-relay start`, which starts the server as a detached process and exits once it answers.
 - The mod reports each tool-calling step and each final answer back. Progress is spoken at most every 30 s (`VOICE_RELAY_NARRATION_SECONDS`), only in a pause, and never over you.
 - On connect, each mod sends the newest part of its visible session history, about 6k tokens, so the agent has context.
@@ -321,6 +326,7 @@ Keys stay in `~/.config/voice-relay/.env` and go only to their own provider.
 uv sync
 uv run pytest
 uv run ruff check src tests
+node --test --test-force-exit tests/plugin.test.mjs
 claude plugin test .
 claude plugin validate .
 claude --plugin-dir .      # load the mod from this checkout

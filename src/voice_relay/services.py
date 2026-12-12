@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 import types
 from collections.abc import AsyncGenerator
@@ -34,9 +35,12 @@ GROQ_URL = "https://api.groq.com/openai/v1"
 NO_REASONING = {"reasoning": {"enabled": False}}  # a voice reply cannot wait for thinking
 MAX_TOKENS = 1000  # a cap, not a target: room for a full read-back and a reasoning model
 SUMMARY_TOKENS = 2000
-CONTEXT_TOKENS = 40_000  # a summary replaces the older messages above this size
+CONTEXT_TOKENS = 200_000  # a summary replaces the older messages above this size
 WINDOW_SHARE = 0.6  # of a small server window: room for the reply and the summary call
 KEPT_MESSAGES = 12
+KNOWN_WINDOWS = {  # the context window of common models, when the server does not say
+    "glm-5.3": 1_048_576,  # 1M, from Z.ai
+}
 SPOKE_OVER = (
     "The operator spoke over you, and the speech recognition got no words."  # see the prompt
 )
@@ -185,7 +189,14 @@ def tts(service: Service, *, speed: float) -> TTSService:
 
 
 async def window(service: Service) -> int | None:
-    """Gives the context size the operator's server reports for the model, or None."""
+    """Gives the model's context window: the operator's setting, the size its server reports, or
+    the known size of a common model. None leaves the gauge's floor."""
+    override = os.environ.get("VOICE_RELAY_LLM_WINDOW", "").strip()
+    if override.isdigit():
+        return int(override)
+    known = KNOWN_WINDOWS.get(_plain(service.model))
+    if known:
+        return known
     if service.provider not in SERVERS:
         return None
     try:
@@ -200,6 +211,12 @@ async def window(service: Service) -> int | None:
             size = size or (row.get("meta") or {}).get("n_ctx_train")  # llama.cpp
             return int(size) if size else None
     return None
+
+
+def _plain(model: str) -> str:
+    """A model name without a provider prefix or a tag, for the known-size table."""
+    name = model.rsplit("/", 1)[-1].split(":")[0].lower()
+    return name.removesuffix("-free")
 
 
 def context(service: Service, *, window: int | None = None) -> LLMAssistantAggregatorParams:

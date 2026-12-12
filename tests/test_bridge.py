@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 from typing import Any
 
@@ -9,10 +10,12 @@ import pytest
 from fastapi import FastAPI
 
 from voice_relay import bridge as bridge_module
+from voice_relay import history as history_module
 from voice_relay import routes, sessions, terminal
 from voice_relay.bridge import QUOTE, STOPPED, Bridge
+from voice_relay.history import History
 from voice_relay.processors import Microphone
-from voice_relay.sessions import ABORT, CONTEXT, TASK
+from voice_relay.sessions import ABORT, CLAUDE, CLOSE, CONTEXT, TASK
 
 TOKEN = "secret"
 BASE = "http://127.0.0.1:7860"
@@ -95,9 +98,10 @@ async def test_an_answer_drops_only_its_session_progress() -> None:
     assert answer.run_llm and answer.messages[0]["content"].startswith(
         "Claude Code in shop finished"
     )
-    assert bridge.state() == [
-        {"name": "shop", "running": False, "waiting": False},
-        {"name": "api", "running": True, "waiting": False},
+    state = [{k: s[k] for k in ("name", "running", "waiting", "last")} for s in bridge.state()]
+    assert state == [
+        {"name": "shop", "running": False, "waiting": False, "last": "done"},
+        {"name": "api", "running": True, "waiting": False, "last": "reads the log"},
     ]
     assert [line for _, line in bridge._progress] == ["reads the log"]
 
@@ -124,6 +128,27 @@ async def test_progress_waits_for_the_reply_to_an_answer(monkeypatch: pytest.Mon
     assert len(worker.frames) == 1
     await asyncio.sleep(0.1)
     assert "api: reads the log" in worker.frames[1].messages[0]["content"]
+
+
+async def test_open_session_works_after_every_session_has_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("shop", "api"):
+        (tmp_path / name).mkdir()
+    opened: list[Path] = []
+    monkeypatch.setattr(terminal, "open_claude", lambda folder, **how: opened.append(folder))
+    bridge, _ = await voiced()
+    await bridge.link("session-1", "shop", str(tmp_path / "shop"))
+    await bridge.unlink("session-1")  # the operator closed it, or the client reloaded and left
+    assert bridge.sessions.live() == []
+
+    call = Call(folder="api")  # no session is linked: the remembered root still finds it
+    await bridge._open_session(call)  # type: ignore[arg-type]
+    assert opened == [(tmp_path / "api").resolve()]
+    assert "api" in call.result
+
+    fresh = Bridge(interval=0)  # a new server remembers too: the roots are on disk
+    await fresh._open_session(Call(folder="shop"))  # type: ignore[arg-type]
 
 
 async def test_open_session_opens_the_spoken_folder_and_its_link_gets_the_task(
@@ -187,10 +212,25 @@ async def test_an_opencode_session_opened_by_voice_claims_its_link_and_starts_wi
     assert not bridge.sessions["ses_continued"].running
 
 
-async def test_routes_refuse_other_websites_a_wrong_token_and_an_unknown_session() -> None:
+def mounted(bridge: Bridge, history: History) -> FastAPI:
     app = FastAPI()
+    routes.mount(
+        app,
+        bridge=bridge,
+        microphone=Microphone(),
+        history=history,
+        token=TOKEN,
+        port=7860,
+        poll=0.05,
+    )
+    return app
+
+
+async def test_routes_refuse_other_websites_a_wrong_token_and_an_unknown_session(
+    tmp_path: Path,
+) -> None:
     bridge = Bridge(interval=0)
-    routes.mount(app, bridge=bridge, microphone=Microphone(), token=TOKEN, port=7860, poll=0.05)
+    app = mounted(bridge, History(tmp_path / "history.jsonl"))
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
         body = {"name": "shop", "cwd": ""}
@@ -218,6 +258,18 @@ async def test_routes_refuse_other_websites_a_wrong_token_and_an_unknown_session
         assert (await client.get("/claude/next", headers=HEADERS)).status_code == 409
 
 
+async def test_desktop_state_carries_the_voice_and_session_context(tmp_path: Path) -> None:
+    bridge = Bridge(interval=0)
+    bridge.context.begin(40_000, [{"role": "user", "content": "x" * 400}])
+    bridge.sessions.link("session-1", "shop", str(tmp_path), CLAUDE)
+    app = mounted(bridge, History(tmp_path / "history.jsonl"))
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+        state = (await client.get("/desktop/state", headers=HEADERS)).json()
+        assert state["context"] == {"used": 104, "total": 40000}
+        assert state["sessions"][0]["context"] is None  # Claude Code: no readable figure
+
+
 async def test_a_held_task_expires(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sessions, "HOLD_SECONDS", 0.0)
     bridge, _ = await voiced()
@@ -225,3 +277,154 @@ async def test_a_held_task_expires(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     await bridge.link("late", "late", str(tmp_path))
     assert (await bridge.sessions["late"].next(1))["kind"] == CONTEXT  # type: ignore[index]
     assert (await bridge.sessions["late"].next(0.01)) is None
+
+
+async def test_the_voice_window_lists_searches_and_opens_conversations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(history_module, "QUIET_SECONDS", 0)  # every reconnect starts afresh
+    history = History(tmp_path / "history.jsonl")
+    history.add("agent", "Hello.")  # the greeting: the operator's first words make the title
+    history.add("you", "Tell shop to run the  lint")
+    history.add("agent", "Sent to shop.")
+    history.add("you", "  ")  # an empty turn is not saved
+    history.begin()  # a voice window connected again, after a quiet
+    history.add("you", "And the tests?", typed=True)
+    app = mounted(Bridge(interval=0), history)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+        listed = (await client.get("/desktop/history", headers=HEADERS)).json()["conversations"]
+        assert [(c["title"], c["lines"]) for c in listed] == [
+            ("And the tests?", 1),
+            ("Tell shop to run the lint", 3),
+        ]
+        found = await client.get("/desktop/history", headers=HEADERS, params={"q": "SHOP lint"})
+        assert [c["title"] for c in found.json()["conversations"]] == ["Tell shop to run the lint"]
+        opened = await client.get(f"/desktop/history/{listed[1]['id']}", headers=HEADERS)
+        assert [(line["who"], line["text"]) for line in opened.json()["lines"]] == [
+            ("agent", "Hello."),
+            ("you", "Tell shop to run the lint"),
+            ("agent", "Sent to shop."),
+        ]
+        wrong = {**HEADERS, "authorization": "Bearer other"}
+        assert (await client.get("/desktop/history", headers=wrong)).status_code == 401
+        path = f"/desktop/history/{listed[0]['id']}"
+        assert (await client.get(path, headers=wrong)).status_code == 401
+
+
+async def test_close_stops_the_turn_then_the_mod_unlinks_that_session_only() -> None:
+    bridge, worker = await voiced("shop", "api")
+    unnamed, unknown = Call(), Call(session="billing")
+    await bridge._close_session(unnamed)  # type: ignore[arg-type]
+    await bridge._close_session(unknown)  # type: ignore[arg-type]
+    assert "shop, api" in unnamed.result and "billing" in unknown.result
+    assert await bridge.sessions["shop"].next(0.01) is None
+
+    await bridge._close_session(Call(session="shop"))  # type: ignore[arg-type]
+    session = bridge.sessions["shop"]
+    assert session.closing and not session.running
+    # only CLOSE is queued, never an abort ahead of it: a poll loop awaiting a slow
+    # turn-cancel before fetching the next command would leave the session linked
+    assert (await session.next(1)) == {"kind": CLOSE, "text": ""}
+    assert await bridge.sessions["api"].next(0.01) is None
+    await bridge._close_session(Call(session="shop"))  # type: ignore[arg-type]
+    assert (await session.next(1)) == {"kind": CLOSE, "text": ""}  # a repeat close re-queues it
+
+    bridge.progress(session, "runs the lint")  # its reports drop while it closes
+    assert bridge._progress == []
+    assert await bridge.answer(session, "done")
+    refused = Call(text="run the tests", session="shop")
+    await bridge._send_task(refused)  # type: ignore[arg-type]
+    assert refused.result == "not sent: shop is closing"
+    assert worker.frames == []
+
+    await bridge.unlink("shop")  # the mod's unlink after the close command
+    assert "shop" not in bridge.sessions
+    assert [s["name"] for s in bridge.state()] == ["api"]
+    assert worker.frames[-1].messages[0]["content"].endswith("Claude Code in api.")
+
+
+async def test_the_stop_button_aborts_a_turn() -> None:
+    bridge = Bridge(interval=0)
+    await bridge.link("session-1", "shop", "")
+    app = mounted(bridge, History(Path("/nonexistent/history.jsonl")))
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+        bridge.sessions["session-1"].polled = time.monotonic()  # it polls: live
+        stop = await client.post("/desktop/stop", headers=HEADERS, json={"name": "shop"})
+        assert stop.status_code == 204
+        assert (await bridge.sessions["session-1"].next(0.01)) == {"kind": ABORT, "text": ""}
+        missing = await client.post("/desktop/stop", headers=HEADERS, json={"name": "nope"})
+        assert missing.status_code == 409
+
+
+async def test_the_close_button_stops_the_turn_and_queues_the_unlink() -> None:
+    bridge = Bridge(interval=0)
+    await bridge.link("session-1", "shop", "")
+    app = mounted(bridge, History(Path("/nonexistent/history.jsonl")))
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+        bridge.sessions["session-1"].polled = time.monotonic()  # it polls: live
+        close = await client.post("/desktop/close", headers=HEADERS, json={"name": "shop"})
+        assert close.status_code == 204
+        assert (await bridge.sessions["session-1"].next(0.01)) == {"kind": CLOSE, "text": ""}
+        missing = await client.post("/desktop/close", headers=HEADERS, json={"name": "nope"})
+        assert missing.status_code == 409
+
+
+def test_history_survives_a_new_server_and_trims_its_oldest_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(history_module, "KEPT_LINES", 10)
+    path = tmp_path / "history.jsonl"
+    for number in range(13):
+        History(path).add("agent", f"line {number}")
+    with path.open("a") as file:
+        file.write('{"cut short\n')  # a crash mid-line loses that line alone
+    history = History(path)  # each server start began its own conversation
+    kept = [c["title"] for c in history.conversations()]
+    texts = [
+        line["text"] for c in reversed(history.conversations()) for line in history.lines(c["id"])
+    ]
+    assert texts == [f"line {n}" for n in range(3, 13)] and len(kept) == 10
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_reconnect_continues_a_recent_conversation_and_a_quiet_one_starts_afresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    history = History(tmp_path / "history.jsonl")
+    history.add("you", "Run the lint")
+    first = history.current
+    history.begin()  # the page reloaded a moment later
+    assert history.said == 1
+    history.add("you", "And the tests")
+    assert history.current == first and history.said == 2
+    assert [c["lines"] for c in history.conversations()] == [2]
+    later = time.time() + history_module.QUIET_SECONDS + 1
+    monkeypatch.setattr(history_module.time, "time", lambda: later)
+    history.begin()  # back after a long quiet
+    assert history.said == 0
+    history.add("you", "Good morning")
+    assert history.current == later
+    assert [c["title"] for c in history.conversations()] == ["Good morning", "Run the lint"]
+
+
+def test_a_reconnect_gives_the_agent_its_conversation_back_and_new_starts_clean(
+    tmp_path: Path,
+) -> None:
+    history = History(tmp_path / "history.jsonl")
+    assert history.begin() == []  # nothing saved yet
+    history.add("you", "My fruit is quince")
+    history.add("agent", "Noted.")
+    recalled = history.begin()  # the page reloaded
+    assert [(line["who"], line["text"]) for line in recalled] == [
+        ("you", "My fruit is quince"),
+        ("agent", "Noted."),
+    ]
+    old = history.current
+    history.fresh()  # the New conversation button
+    assert history.current != old and history.said == 0
+    assert history.begin() == []  # the reconnect after it keeps the new, empty conversation
+    history.add("you", "Hello again")
+    assert [c["title"] for c in history.conversations()] == ["Hello again", "My fruit is quince"]

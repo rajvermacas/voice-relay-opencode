@@ -1,4 +1,5 @@
-"""Pipeline processors: the preamble filter after the model, the mute gate after the input."""
+"""Pipeline processors: the preamble filter after the model, the mute gate and the typed-text
+recorder after the input."""
 
 from __future__ import annotations
 
@@ -12,6 +13,9 @@ from pipecat.frames.frames import (
     LLMTextFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.processors.frameworks.rtvi.frames import RTVISendTextFrame
+
+from .history import History
 
 LONG_CHARS = 300  # a preamble is shorter, a long answer streams after this
 
@@ -30,6 +34,21 @@ class MuteGate(FrameProcessor):
         await super().process_frame(frame, direction)
         if not (self._microphone.muted and isinstance(frame, InputAudioRawFrame)):
             await self.push_frame(frame, direction)
+
+
+class Typed(FrameProcessor):
+    """Saves what the operator typed in the voice window. Typed text enters the context as an
+    appended message, so the user turn events that save spoken lines never see it."""
+
+    def __init__(self, history: History) -> None:
+        super().__init__()
+        self._history = history
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if isinstance(frame, RTVISendTextFrame):
+            self._history.add("you", frame.text, typed=True)
+        await self.push_frame(frame, direction)
 
 
 class Preamble(FrameProcessor):
