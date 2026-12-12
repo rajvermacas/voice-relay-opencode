@@ -33,7 +33,7 @@ export default {
     await ctx.command.transform(editor =>
       editor.add({
         name: 'voice-relay',
-        description: 'Talk to this session by voice. /voice-relay off unlinks it, /voice-relay quit stops the voice server.',
+        description: 'Talk to this session by voice. /voice-relay settings, off (unlink), quit (stop the voice server).',
         execute: async ({ sessionID, prompt }) => command(relay, sessionID, prompt.text.trim()),
       }),
     )
@@ -53,11 +53,16 @@ async function command(relay, sessionID, args) {
     if (args === 'quit') await call(relay, { sessionID }, '/control/quit', {})
     return
   }
-  void connect(relay, sessionID)
+  if (args === 'settings') {
+    if (await ready(relay)) await call(relay, { sessionID }, '/control/open', { page: 'settings' })
+    return
+  }
+  void connect(relay, sessionID, true)
 }
 
-/** Links the session to the voice server, starting the server first when it is not up. */
-async function connect(relay, sessionID) {
+/** Links the session to the voice server, starting the server first when it is not up, and opens the voice
+ * window unless one is open. */
+async function connect(relay, sessionID, open) {
   const link = relay.links.get(sessionID) ?? { sessionID, attempt: 0, text: '', tools: [], names: new Map() }
   relay.links.set(sessionID, link)
   const attempt = ++link.attempt // a newer /voice-relay or off ends an older connect
@@ -65,6 +70,7 @@ async function connect(relay, sessionID) {
   if (!(await ready(relay)) || link.attempt !== attempt || !(await linkSession(relay, link))) return
   link.on = true
   if (!link.polling) void poll(relay, link)
+  if (open) await call(relay, link, '/control/open', { page: 'voice' })
 }
 
 async function stop(relay, link, route) {
@@ -141,7 +147,7 @@ async function claim(relay, sessionID) {
   relay.asked.add(sessionID)
   const cwd = relay.ctx.location?.directory ?? process.cwd()
   const reply = await call(relay, { sessionID }, '/session/claim', { cwd })
-  if (reply.status === 200 && JSON.parse(reply.text).claimed) await connect(relay, sessionID)
+  if (reply.status === 200 && JSON.parse(reply.text).claimed) await connect(relay, sessionID, false)
 }
 
 async function watch(relay, events) {

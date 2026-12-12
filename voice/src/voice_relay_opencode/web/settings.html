@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Voice relay settings</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<main>
+  <header>
+    <h1>Voice relay settings</h1>
+    <a href="/voice" id="back">Voice window</a>
+  </header>
+  <p id="status" class="status" role="status" aria-live="polite">Loading…</p>
+  <form id="form">
+    <label>OpenRouter API key
+      <small id="key-state">The voice agent runs on OpenRouter.</small>
+      <input name="openrouter_api_key" type="password" autocomplete="off" placeholder="Leave empty to keep the saved key">
+    </label>
+    <label>Voice agent model
+      <small>An OpenRouter model id.</small>
+      <input name="llm_model" required>
+    </label>
+    <label>Speech to text server
+      <small>The address of an OpenAI-compatible transcription server, such as local Parakeet.</small>
+      <input name="stt_url" type="url" required>
+    </label>
+    <label>Speech to text model
+      <input name="stt_model" required>
+    </label>
+    <label>Language
+      <small>A language code such as en.</small>
+      <input name="stt_language" required>
+    </label>
+    <label>Kokoro voice
+      <small>For example af_heart, af_bella, am_adam, bf_emma.</small>
+      <input name="tts_voice" required>
+    </label>
+    <label>Projects folders
+      <small>Where "open a session in …" looks for folders. Separate several with a colon.</small>
+      <input name="projects" required>
+    </label>
+    <div><button class="primary" type="submit">Save</button></div>
+  </form>
+  <p class="status">Changes apply the next time the voice window connects.</p>
+</main>
+<script src="/assets/settings.js"></script>
+</body>
+</html>

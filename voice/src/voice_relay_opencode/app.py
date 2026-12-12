@@ -1,7 +1,8 @@
 """The HTTP side of the voice server.
 
 Linked OpenCode sessions use the /session routes with an x-opencode-session header. The voice agent and the
-voice window drive sessions through the /control routes. Every route but /health needs the token.
+voice window drive sessions through the /control routes. Every route needs the token but /health and the pages
+with their scripts, which hold no secret.
 """
 
 from __future__ import annotations
@@ -13,11 +14,14 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
+from voice_relay_opencode import pages
+from voice_relay_opencode import settings as settings_module
 from voice_relay_opencode.bridge import REPORTS, Bridge, UnknownSession
 from voice_relay_opencode.config import SERVICE
 from voice_relay_opencode.launcher import Launcher
+from voice_relay_opencode.pages import Opener
 
 if TYPE_CHECKING:  # the voice pipeline loads Pipecat and its models; tests of the bridge do without it
     from voice_relay_opencode.voice import Voice
@@ -35,6 +39,7 @@ def create_app(
     quit: Callable[[], None] = lambda: None,
     voice: Voice | None = None,
     launcher: Launcher | None = None,
+    opener: Opener | None = None,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=_lifespan(voice))
 
@@ -44,7 +49,8 @@ def create_app(
         if request.url.hostname not in LOCAL_HOSTS:
             return Response(status_code=403)
         given = request.headers.get("authorization", "")
-        if request.url.path != "/health" and not hmac.compare_digest(given.encode(), f"Bearer {token}".encode()):
+        public = request.method == "GET" and _public(request.url.path)
+        if not public and not hmac.compare_digest(given.encode(), f"Bearer {token}".encode()):
             return Response(status_code=401)
         return await call_next(request)
 
@@ -65,6 +71,7 @@ def create_app(
 
     if voice is not None:
         _voice_routes(app, voice)
+    _page_routes(app, voice, opener)
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -132,6 +139,56 @@ def _voice_routes(app: FastAPI, voice: Voice) -> None:
     async def offer(request: Request) -> Response:
         answer = await voice.offer(await _body(request))
         return Response(status_code=204) if answer is None else JSONResponse(answer)
+
+
+def _page_routes(app: FastAPI, voice: Voice | None, opener: Opener | None) -> None:
+    @app.get("/voice")
+    @app.get("/settings")
+    async def show(request: Request) -> Response:
+        return HTMLResponse(pages.page(request.url.path.strip("/")), headers=pages.HEADERS)
+
+    @app.get("/favicon.ico", status_code=204)
+    async def favicon() -> None:
+        """Browsers ask for it on every page; an empty answer keeps their consoles free of 401s."""
+
+    @app.get("/assets/{name}")
+    async def asset(name: str) -> Response:
+        found = pages.asset(name)
+        if found is None:
+            raise HTTPException(404)
+        return Response(found[0], media_type=found[1], headers=pages.HEADERS)
+
+    @app.post("/control/open")
+    async def open_page(request: Request) -> dict[str, bool]:
+        if opener is None:
+            raise HTTPException(503, "this server opens no browser")
+        try:
+            opened = opener.open(_text(await _body(request), "page"), connected=voice is not None and voice.connected)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return {"opened": opened}
+
+    @app.get("/control/conversation")
+    async def conversation() -> dict[str, Any]:
+        return {"connected": voice is not None and voice.connected, "lines": voice.conversation() if voice else []}
+
+    @app.get("/control/settings")
+    async def read_settings() -> dict[str, Any]:
+        return pages.shown(settings_module.load())
+
+    @app.post("/control/settings")
+    async def write_settings(request: Request) -> dict[str, Any]:
+        try:
+            chosen = pages.apply(await _body(request))
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        settings_module.save(chosen)
+        return pages.shown(chosen)
+
+
+def _public(path: str) -> bool:
+    """The routes a browser loads with no token: the health check, the two pages, and their scripts."""
+    return path in ("/health", "/voice", "/settings", "/favicon.ico") or path.startswith("/assets/")
 
 
 def _lifespan(voice: Voice | None) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:

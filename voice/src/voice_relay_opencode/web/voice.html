@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Voice relay for OpenCode</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<main>
+  <header>
+    <h1>Voice relay for OpenCode</h1>
+    <button id="mute" type="button" aria-pressed="false" disabled>Mute</button>
+    <button id="connect" class="primary" type="button">Connect</button>
+    <a href="/settings" id="settings">Settings</a>
+  </header>
+  <p id="status" class="status" role="status" aria-live="polite">Not connected.</p>
+  <section aria-labelledby="sessions-title">
+    <h2 id="sessions-title">Linked sessions</h2>
+    <ul id="sessions" class="sessions"></ul>
+  </section>
+  <section aria-labelledby="conversation-title">
+    <h2 id="conversation-title">Conversation</h2>
+    <ol id="conversation" class="conversation" aria-live="polite"></ol>
+  </section>
+  <audio id="speaker" autoplay></audio>
+</main>
+<script src="/assets/voice.js"></script>
+</body>
+</html>

@@ -15,6 +15,7 @@ from voice_relay_opencode.app import create_app
 from voice_relay_opencode.bridge import Bridge
 from voice_relay_opencode.config import HOME, PORT, SERVICE, token
 from voice_relay_opencode.launcher import Launcher
+from voice_relay_opencode.pages import Opener
 
 START_SECONDS = 20.0
 
@@ -37,7 +38,9 @@ def serve() -> int:
     bridge, launcher = Bridge(), Launcher()
     voice = Voice(Agent(bridge, launcher))
     stop = lambda: setattr(server, "should_exit", True)  # noqa: E731
-    config.app = create_app(bridge, token(), quit=stop, voice=voice, launcher=launcher)
+    secret = token()
+    opener = Opener(f"http://127.0.0.1:{PORT}", secret)
+    config.app = create_app(bridge, secret, quit=stop, voice=voice, launcher=launcher, opener=opener)
     server.run()
     return 0
 

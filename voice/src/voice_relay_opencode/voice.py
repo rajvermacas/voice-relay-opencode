@@ -48,7 +48,23 @@ class Voice:
         self.load = load
         self.handler = SmallWebRTCRequestHandler(connection_mode=ConnectionMode.SINGLE)
         self.worker: PipelineWorker | None = None
+        self.context: LLMContext | None = None  # the last window's conversation, shown until the next one starts
         self.pending: deque[str] = deque(maxlen=PENDING)
+
+    @property
+    def connected(self) -> bool:
+        return self.worker is not None
+
+    def conversation(self) -> list[dict[str, str]]:
+        """What was said in the voice window, oldest first: the operator, the agent, and session notes."""
+        lines = []
+        for message in self.context.get_messages() if self.context else []:
+            role, content = message.get("role"), message.get("content")
+            if role not in ("user", "assistant") or not isinstance(content, str) or not content.strip():
+                continue
+            note = role == "user" and content.startswith("[")
+            lines.append({"from": "session" if note else "operator" if role == "user" else "agent", "text": content})
+        return lines
 
     async def offer(self, body: dict[str, Any]) -> dict[str, str] | None:
         """Answers the voice window's WebRTC offer and starts the pipeline once the connection is up."""
@@ -84,7 +100,7 @@ class Voice:
         if self.pending:
             messages.append({"role": "user", "content": "\n".join(self.pending)})
             self.pending.clear()
-        context = LLMContext(messages, ToolsSchema(standard_tools=self.agent.tools))
+        context = self.context = LLMContext(messages, ToolsSchema(standard_tools=self.agent.tools))
         pair = LLMContextAggregatorPair(context, user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()))
         pipeline = Pipeline([transport.input(), stt, pair.user(), llm, tts, transport.output(), pair.assistant()])
         return PipelineWorker(pipeline, params=PipelineParams(), idle_timeout_secs=IDLE_SECONDS)

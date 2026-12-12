@@ -1,0 +1,29 @@
+:root { color-scheme: light dark; --line: #8884; --muted: #888; --accent: #2f6fde; --warn: #d9822b; --bad: #c0392b; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 15px/1.45 -apple-system, system-ui, sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 20px; display: grid; gap: 16px; }
+header { display: flex; align-items: center; gap: 12px; }
+h1 { font-size: 18px; margin: 0; flex: 1; }
+h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 0 0 6px; }
+button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: none; color: inherit; cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+a { color: var(--accent); }
+.status { color: var(--muted); }
+.status.bad { color: var(--bad); }
+ul.sessions { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+ul.sessions li { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: flex; gap: 8px; }
+ul.sessions .name { font-weight: 600; flex: 1; }
+.badge { font-size: 12px; padding: 1px 8px; border-radius: 99px; border: 1px solid var(--line); }
+.badge.running { color: var(--accent); border-color: var(--accent); }
+.badge.waiting { color: var(--warn); border-color: var(--warn); }
+ol.conversation { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+ol.conversation li { padding: 8px 10px; border-radius: 8px; white-space: pre-wrap; }
+ol.conversation .operator { background: #2f6fde22; justify-self: end; max-width: 85%; }
+ol.conversation .agent { background: #8882; max-width: 85%; }
+ol.conversation .session { color: var(--muted); font-size: 13px; }
+form { display: grid; gap: 14px; }
+label { display: grid; gap: 4px; font-weight: 600; }
+label small { font-weight: 400; color: var(--muted); }
+input { font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: none; color: inherit; }
+.empty { color: var(--muted); }
