@@ -1,0 +1,8 @@
+{
+  "name": "voice-relay-opencode",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Voice relay for OpenCode 2.x: talk to an OpenCode session through the voice-relay server.",
+  "type": "module",
+  "exports": { ".": "./server.js" }
+}
