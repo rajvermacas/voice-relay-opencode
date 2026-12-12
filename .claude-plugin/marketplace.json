@@ -1,5 +1,5 @@
 {
-  "name": "softcery",
+  "name": "voice-relay-unified",
   "owner": {
     "name": "Softcery"
   },
@@ -7,8 +7,8 @@
     {
       "name": "voice-relay",
       "source": "./",
-      "description": "Talk to Claude Code by voice."
+      "description": "Talk to Claude Code and OpenCode by voice."
     }
   ],
-  "description": "Claude Code plugins by Softcery."
+  "description": "Voice relay for Claude Code and OpenCode."
 }
