@@ -1,20 +1,22 @@
-// Voice relay for OpenCode 2.x (Promise plugin API). The OpenCode side of the voice bridge: it speaks the same
-// /claude/* protocol as the Claude Code module (hooks/register.ts) and starts the same voice server.
-// Install: add { "package": "/Users/mrinalraj/Projects/voice-relay-opencode" } to "plugins" in ~/.config/opencode/opencode.json, then run
-// /voice-relay in a session. Options: "port" (7860), "root" (the voice-relay plugin folder that holds the server).
+// Voice relay for OpenCode 2.x (Promise plugin API): the OpenCode side of the voice bridge. It links a session to
+// this repository's own voice server (./voice), runs the voice agent's commands in it, and reports back.
+// Install: add { "package": "/Users/mrinalraj/Projects/voice-relay-opencode" } to "plugins" in
+// ~/.config/opencode/opencode.json, then run /voice-relay in a session. Option: "port" (7870).
 import { execFile } from 'node:child_process'
-import { readdir, readFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const RETRY_MS = 5000
-const START_MS = 600_000 // the first start installs the server
+const START_MS = 600_000 // the first start installs the server's Python packages
 const LINE_CHARS = 400
 const TARGET_CHARS = 60
 const HISTORY_CHARS = 24_000 // the newest messages of the session, about 6k tokens
 const MESSAGE_CHARS = 4_000
-const TOKEN_FILE = path.join(homedir(), '.config/voice-relay/token')
-const SERVER_ROOT = path.join(homedir(), '.claude/plugins/cache/softcery/voice-relay')
+const SERVICE = 'voice-relay-opencode'
+const TOKEN_FILE = path.join(homedir(), '.config', SERVICE, 'token')
+const VOICE_PROJECT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'voice')
 const STOPPED = 'The operator stopped the previous request before it finished. Resume it only if this prompt asks for it.'
 const ABORTED = '(The operator stopped this turn before it finished.)'
 const FAILED = '(This turn failed before it finished.)'
@@ -27,11 +29,11 @@ const EVENTS = [
 export default {
   id: 'voice-relay',
   async setup(ctx) {
-    const relay = { ctx, base: `http://127.0.0.1:${ctx.options.port || 7860}`, links: new Map(), alive: true }
+    const relay = { ctx, base: `http://127.0.0.1:${ctx.options.port || 7870}`, links: new Map(), alive: true }
     await ctx.command.transform(editor =>
       editor.add({
         name: 'voice-relay',
-        description: 'Talk to this session by voice. /voice-relay settings, off, quit.',
+        description: 'Talk to this session by voice. /voice-relay off unlinks it, /voice-relay quit stops the voice server.',
         execute: async ({ sessionID, prompt }) => command(relay, sessionID, prompt.text.trim()),
       }),
     )
@@ -39,7 +41,7 @@ export default {
     void watch(relay, ctx.event.subscribe({ types: EVENTS }))
     return async () => {
       relay.alive = false
-      await Promise.all([...relay.links.values()].map(link => stop(relay, link, '/claude/unlink')))
+      await Promise.all([...relay.links.values()].map(link => stop(relay, link, '/session/unlink')))
     }
   },
 }
@@ -47,18 +49,14 @@ export default {
 async function command(relay, sessionID, args) {
   const link = relay.links.get(sessionID)
   if (args === 'off' || args === 'quit') {
-    if (link) await stop(relay, link, args === 'quit' ? '/desktop/quit' : '/claude/unlink')
-    else if (args === 'quit') await call(relay, { sessionID }, '/desktop/quit', {})
-    return
-  }
-  if (args === 'settings') {
-    if (await ready(relay)) await call(relay, { sessionID }, '/desktop/open', { page: 'settings' })
+    if (link) await stop(relay, link, '/session/unlink')
+    if (args === 'quit') await call(relay, { sessionID }, '/control/quit', {})
     return
   }
   void connect(relay, sessionID)
 }
 
-/** Links the session and opens the voice window, which asks for any missing key itself. */
+/** Links the session to the voice server, starting the server first when it is not up. */
 async function connect(relay, sessionID) {
   const link = relay.links.get(sessionID) ?? { sessionID, attempt: 0, text: '', tools: [], names: new Map() }
   relay.links.set(sessionID, link)
@@ -67,15 +65,14 @@ async function connect(relay, sessionID) {
   if (!(await ready(relay)) || link.attempt !== attempt || !(await linkSession(relay, link))) return
   link.on = true
   if (!link.polling) void poll(relay, link)
-  await call(relay, link, '/desktop/open', { page: 'client' })
 }
 
-async function stop(relay, link, path) {
+async function stop(relay, link, route) {
   link.attempt += 1
   link.on = false
   link.abort?.abort()
   relay.links.delete(link.sessionID)
-  await call(relay, link, path, {})
+  await call(relay, link, route, {})
 }
 
 async function ready(relay) {
@@ -83,27 +80,18 @@ async function ready(relay) {
 }
 
 async function start(relay) {
-  const root = relay.ctx.options.root ?? (await newest(SERVER_ROOT))
-  if (root === undefined) return false
-  const args = ['run', '--frozen', '--no-dev', '--quiet', '--project', root, 'voice-relay', 'start']
-  const env = { ...process.env, VOICE_RELAY_PORT: String(relay.ctx.options.port || 7860) }
+  const args = ['run', '--frozen', '--no-dev', '--quiet', '--project', VOICE_PROJECT, SERVICE, 'start']
+  const env = { ...process.env, VOICE_RELAY_OPENCODE_PORT: String(relay.ctx.options.port || 7870) }
   return new Promise(resolve => {
-    execFile('uv', args, { cwd: root, env, timeout: START_MS }, error => resolve(error === null))
+    execFile('uv', args, { cwd: VOICE_PROJECT, env, timeout: START_MS }, error => resolve(error === null))
   })
-}
-
-/** The newest installed version of the voice-relay Claude Code plugin, which carries the server. */
-async function newest(folder) {
-  const versions = await readdir(folder).catch(() => [])
-  const sorted = versions.filter(name => /^\d+\.\d+\.\d+/.test(name)).sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
-  return sorted.length > 0 ? path.join(folder, sorted.at(-1)) : undefined
 }
 
 async function linkSession(relay, link) {
   const session = await relay.ctx.session.get({ sessionID: link.sessionID }).catch(() => undefined)
   const cwd = session?.location?.directory ?? relay.ctx.location?.directory ?? process.cwd()
   const folder = cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? 'session'
-  const reply = await call(relay, link, '/claude/link', { name: folder, cwd })
+  const reply = await call(relay, link, '/session/link', { name: folder, cwd })
   if (reply.status !== 200) return false
   link.name = JSON.parse(reply.text).name
   return true
@@ -112,7 +100,7 @@ async function linkSession(relay, link) {
 async function poll(relay, link) {
   link.polling = true
   while (link.on && relay.alive) {
-    const { status, text } = await call(relay, link, '/claude/next')
+    const { status, text } = await call(relay, link, '/session/next')
     if (!link.on || !relay.alive) break
     if (status === 409) {
       if (!(await linkSession(relay, link))) await pause(RETRY_MS)
@@ -130,20 +118,20 @@ async function run(relay, command, link) {
   if (command.kind === 'task') {
     void session.prompt({ sessionID: link.sessionID, text: command.text, metadata: { source: SOURCE } }).catch(() => undefined)
   } else if (command.kind === 'context') {
-    await call(relay, link, '/claude/context', { history: await history(relay, link.sessionID) })
+    await call(relay, link, '/session/history', { history: await history(relay, link.sessionID) })
   } else if (link.running) {
     await session.interrupt({ sessionID: link.sessionID })
     link.stopped = true
   }
 }
 
-/** Tells the next prompt that a voice abort cut the last turn short, and echoes typed prompts to the voice window. */
+/** Tells the next prompt that a voice abort cut the last turn short, and reports typed prompts to the voice agent. */
 function submitted(relay, e) {
   const link = relay.links.get(e.sessionID)
   if (!link?.on) return
   if (link.stopped) e.prompt.text = `${STOPPED}\n\n${e.prompt.text}`
   link.stopped = false
-  if (e.metadata?.source !== SOURCE && e.prompt.text.trim() !== '') void call(relay, link, '/claude/typed', { text: e.prompt.text })
+  if (e.metadata?.source !== SOURCE && e.prompt.text.trim() !== '') void report(relay, link, 'typed', e.prompt.text)
 }
 
 async function watch(relay, events) {
@@ -161,29 +149,33 @@ async function observe(relay, link, { type, data }) {
   else if (type === 'session.step.ended' && data.finish === 'tool-calls') {
     const line = progress(link.text, link.tools)
     Object.assign(link, { text: '', tools: [] })
-    if (line !== '') await call(relay, link, '/claude/progress', { line })
+    if (line !== '') await report(relay, link, 'progress', line)
   } else if (type === 'permission.asked') {
-    await call(relay, link, '/claude/waiting', { action: `${data.action} ${clip(data.resources.join(' '), TARGET_CHARS)}`.trim() })
+    await report(relay, link, 'waiting', `${data.action} ${clip(data.resources.join(' '), TARGET_CHARS)}`.trim())
   } else if (type === 'session.deleted') {
-    await stop(relay, link, '/claude/unlink')
+    await stop(relay, link, '/session/unlink')
   } else if (type.startsWith('session.execution.')) {
     const answer = { succeeded: link.text.trim(), interrupted: ABORTED, failed: FAILED }[type.split('.').at(-1)]
     Object.assign(link, { running: false, text: '', tools: [] })
-    if (answer) await call(relay, link, '/claude/answer', { answer })
+    await report(relay, link, 'answer', answer || '(The turn ended without a reply.)')
   }
 }
 
+function report(relay, link, kind, text) {
+  return call(relay, link, '/session/report', { kind, text })
+}
+
 async function up(relay) {
-  return fetch(`${relay.base}/claude/health`)
-    .then(async reply => reply.status === 200 && (await reply.text()).includes('voice-relay'))
+  return fetch(`${relay.base}/health`)
+    .then(async reply => reply.status === 200 && (await reply.json()).service === SERVICE)
     .catch(() => false)
 }
 
-/** One bridge call: a POST with a body, else a long-poll GET the link can abort. Status 0 means no answer. */
+/** One server call: a POST with a body, else a long-poll GET the link can abort. Status 0 means no answer. */
 async function call(relay, link, route, body) {
   const token = await readFile(TOKEN_FILE, 'utf8').then(text => text.trim(), () => undefined)
   if (token === undefined) return { status: 0, text: '' }
-  const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-claude-session': link.sessionID }
+  const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-opencode-session': link.sessionID }
   if (body === undefined) link.abort = new AbortController()
   const init = body === undefined ? { headers, signal: link.abort.signal } : { method: 'POST', headers, body: JSON.stringify(body) }
   const reply = await fetch(`${relay.base}${route}`, init).catch(() => undefined)

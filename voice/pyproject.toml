@@ -1,0 +1,18 @@
+[project]
+name = "voice-relay-opencode"
+version = "0.1.0"
+description = "Voice server for the OpenCode voice relay plugin."
+requires-python = ">=3.11"
+dependencies = [
+  "pipecat-ai[kokoro,openai,openrouter,runner,silero,webrtc]==1.18.0",
+]
+
+[project.scripts]
+voice-relay-opencode = "voice_relay_opencode.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = ["pytest"]

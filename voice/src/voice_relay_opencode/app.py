@@ -1,0 +1,128 @@
+"""The HTTP side of the voice server.
+
+Linked OpenCode sessions use the /session routes with an x-opencode-session header. The voice agent and the
+voice window drive sessions through the /control routes. Every route but /health needs the token.
+"""
+
+from __future__ import annotations
+
+import hmac
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+
+from voice_relay_opencode.bridge import REPORTS, Bridge, UnknownSession
+from voice_relay_opencode.config import SERVICE
+
+SESSION_HEADER = "x-opencode-session"
+POLL_SECONDS = 25.0
+LOCAL_HOSTS = {"127.0.0.1", "localhost"}
+
+
+def create_app(bridge: Bridge, token: str, *, poll: float = POLL_SECONDS, quit: Callable[[], None] = lambda: None) -> FastAPI:
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+        # The Host check stops DNS rebinding: a website that resolves its own name to 127.0.0.1.
+        if request.url.hostname not in LOCAL_HOSTS:
+            return Response(status_code=403)
+        given = request.headers.get("authorization", "")
+        if request.url.path != "/health" and not hmac.compare_digest(given.encode(), f"Bearer {token}".encode()):
+            return Response(status_code=401)
+        return await call_next(request)
+
+    @app.exception_handler(UnknownSession)
+    async def unknown(request: Request, error: UnknownSession) -> Response:
+        # A session id the server does not know asks the plugin to link again; a name the agent got wrong is a 404.
+        status = 409 if request.url.path.startswith("/session/") else 404
+        return JSONResponse({"error": str(error)}, status_code=status)
+
+    _session_routes(app, bridge, poll)
+    _control_routes(app, bridge, quit)
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"service": SERVICE}
+
+    return app
+
+
+def _session_routes(app: FastAPI, bridge: Bridge, poll: float) -> None:
+    @app.post("/session/link")
+    async def link(request: Request) -> dict[str, str]:
+        body = await _body(request)
+        return {"name": bridge.link(_session_id(request), _text(body, "name"), _text(body, "cwd"))}
+
+    @app.post("/session/unlink", status_code=204)
+    async def unlink(request: Request) -> None:
+        bridge.unlink(_session_id(request))
+
+    @app.get("/session/next")
+    async def next_command(request: Request) -> Response:
+        command = await bridge.next(_session_id(request), poll)
+        return Response(status_code=204) if command is None else JSONResponse(command)
+
+    @app.post("/session/report", status_code=204)
+    async def report(request: Request) -> None:
+        body = await _body(request)
+        kind = _text(body, "kind")
+        if kind not in REPORTS:
+            raise HTTPException(400, f"kind: expected one of {', '.join(REPORTS)}")
+        bridge.report(_session_id(request), kind, _text(body, "text"))  # type: ignore[arg-type]
+
+    @app.post("/session/history", status_code=204)
+    async def history(request: Request) -> None:
+        bridge.deliver_history(_session_id(request), _text(await _body(request), "history"))
+
+
+def _control_routes(app: FastAPI, bridge: Bridge, quit: Callable[[], None]) -> None:
+    @app.get("/control/state")
+    async def state() -> dict[str, Any]:
+        return {"sessions": bridge.state()}
+
+    @app.post("/control/task")
+    async def task(request: Request) -> dict[str, str]:
+        body = await _body(request)
+        return {"session": bridge.send_task(_text(body, "session"), _text(body, "text"))}
+
+    @app.post("/control/abort")
+    async def abort(request: Request) -> dict[str, str]:
+        return {"session": bridge.abort(_text(await _body(request), "session"))}
+
+    @app.post("/control/history")
+    async def history(request: Request) -> dict[str, str]:
+        try:
+            return {"history": await bridge.history(_text(await _body(request), "session"))}
+        except TimeoutError:
+            raise HTTPException(504, "the session did not send its history in time") from None
+
+    @app.post("/control/quit", status_code=204)
+    async def stop() -> None:
+        quit()
+
+
+def _session_id(request: Request) -> str:
+    session_id = request.headers.get(SESSION_HEADER, "").strip()
+    if not session_id:
+        raise HTTPException(400, f"{SESSION_HEADER}: expected an OpenCode session id")
+    return session_id
+
+
+async def _body(request: Request) -> dict[str, Any]:
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(400, "expected a JSON object") from None
+    if not isinstance(body, dict):
+        raise HTTPException(400, "expected a JSON object")
+    return body
+
+
+def _text(body: dict[str, Any], field: str) -> str:
+    value = body.get(field)
+    if not isinstance(value, str):
+        raise HTTPException(400, f"{field}: expected a string")
+    return value
