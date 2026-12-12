@@ -117,6 +117,14 @@ $('connect').addEventListener('click', () => connect())
 $('mute').addEventListener('click', () => setMuted($('mute').getAttribute('aria-pressed') !== 'true'))
 $('settings').addEventListener('click', event => { event.preventDefault(); location.assign(`/settings#${token ?? ''}`) })
 window.addEventListener('pagehide', () => disconnect())
+/** What keeps the voice from working, checked now and then: each check asks the providers. */
+async function checkProblems() {
+  const { problems } = await api('/control/problems').catch(() => ({ problems: [] }))
+  $('problems').hidden = problems.length === 0
+  $('problems').replaceChildren(...problems.map(text => Object.assign(document.createElement('li'), { textContent: text })))
+}
+
 refresh()
 setInterval(refresh, 1500)
+if (token) { checkProblems(); setInterval(checkProblems, 30000) }
 if (token) connect()

@@ -19,6 +19,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from voice_relay_opencode import pages
 from voice_relay_opencode import settings as settings_module
 from voice_relay_opencode.bridge import REPORTS, Bridge, UnknownSession
+from voice_relay_opencode.checks import problems
 from voice_relay_opencode.config import SERVICE
 from voice_relay_opencode.launcher import Launcher
 from voice_relay_opencode.pages import Opener
@@ -82,9 +83,11 @@ def create_app(
 
 def _session_routes(app: FastAPI, bridge: Bridge, poll: float) -> None:
     @app.post("/session/link")
-    async def link(request: Request) -> dict[str, str]:
+    async def link(request: Request) -> dict[str, Any]:
+        """Links the session and says what keeps the voice from working, for the plugin to show in OpenCode."""
         body = await _body(request)
-        return {"name": bridge.link(_session_id(request), _text(body, "name"), _text(body, "cwd"))}
+        name = bridge.link(_session_id(request), _text(body, "name"), _text(body, "cwd"))
+        return {"name": name, "problems": await problems()}
 
     @app.post("/session/unlink", status_code=204)
     async def unlink(request: Request) -> None:
@@ -171,6 +174,10 @@ def _page_routes(app: FastAPI, voice: Voice | None, opener: Opener | None) -> No
     @app.get("/control/conversation")
     async def conversation() -> dict[str, Any]:
         return {"connected": voice is not None and voice.connected, "lines": voice.conversation() if voice else []}
+
+    @app.get("/control/problems")
+    async def current_problems() -> dict[str, list[str]]:
+        return {"problems": await problems()}
 
     @app.get("/control/settings")
     async def read_settings() -> dict[str, Any]:

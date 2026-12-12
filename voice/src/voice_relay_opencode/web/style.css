@@ -1,4 +1,4 @@
-:root { color-scheme: light dark; --line: #8884; --muted: #888; --accent: #2f6fde; --warn: #d9822b; --bad: #c0392b; }
+:root { color-scheme: light dark; --line: #8884; --muted: #888; --accent: #2f6fde; --warn: #d9822b; --bad: #c0392b; --warn-bg: #d9822b1f; }
 * { box-sizing: border-box; }
 body { margin: 0; font: 15px/1.45 -apple-system, system-ui, sans-serif; }
 main { max-width: 760px; margin: 0 auto; padding: 20px; display: grid; gap: 16px; }
@@ -27,3 +27,6 @@ label { display: grid; gap: 4px; font-weight: 600; }
 label small { font-weight: 400; color: var(--muted); }
 input { font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: none; color: inherit; }
 .empty { color: var(--muted); }
+
+.problems { margin: 0 0 16px; padding: 10px 14px 10px 30px; border-radius: 8px; background: var(--warn-bg); color: var(--warn); }
+.problems li { margin: 4px 0; }

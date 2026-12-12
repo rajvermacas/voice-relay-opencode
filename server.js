@@ -17,6 +17,20 @@ const MESSAGE_CHARS = 4_000
 const SERVICE = 'voice-relay-opencode'
 const TOKEN_FILE = path.join(homedir(), '.config', SERVICE, 'token')
 const VOICE_PROJECT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'voice')
+const UV = 'https://docs.astral.sh/uv/getting-started/installation/'
+export const NOTICES = {
+  id: 'voice-relay-opencode',
+  methods: {},
+  events: {
+    notice: {
+      schema: {
+        type: 'object',
+        properties: { sessionID: { type: 'string' }, message: { type: 'string' }, variant: { type: 'string' } },
+        required: ['sessionID', 'message', 'variant'],
+      },
+    },
+  },
+}
 const STOPPED = 'The operator stopped the previous request before it finished. Resume it only if this prompt asks for it.'
 const ABORTED = '(The operator stopped this turn before it finished.)'
 const FAILED = '(This turn failed before it finished.)'
@@ -37,6 +51,7 @@ export default {
         execute: async ({ sessionID, prompt }) => command(relay, sessionID, prompt.text.trim()),
       }),
     )
+    relay.rpc = await ctx.rpc.register(NOTICES, {})
     await ctx.session.hook('prompt', e => submitted(relay, e))
     void watch(relay, ctx.event.subscribe({ types: EVENTS }))
     return async () => {
@@ -54,7 +69,9 @@ async function command(relay, sessionID, args) {
     return
   }
   if (args === 'settings') {
-    if (await ready(relay)) await call(relay, { sessionID }, '/control/open', { page: 'settings' })
+    const started = await ready(relay)
+    if (started === true) await call(relay, { sessionID }, '/control/open', { page: 'settings' })
+    else await tell(relay, sessionID, [started])
     return
   }
   void connect(relay, sessionID, true)
@@ -67,10 +84,23 @@ async function connect(relay, sessionID, open) {
   relay.links.set(sessionID, link)
   const attempt = ++link.attempt // a newer /voice-relay or off ends an older connect
   link.on = false
-  if (!(await ready(relay)) || link.attempt !== attempt || !(await linkSession(relay, link))) return
+  const started = await ready(relay)
+  if (started !== true) return tell(relay, sessionID, [started])
+  if (link.attempt !== attempt) return
+  const linked = await linkSession(relay, link)
+  if (linked === undefined) return tell(relay, sessionID, ['The voice server did not accept the link. Run /voice-relay again.'])
   link.on = true
   if (!link.polling) void poll(relay, link)
-  if (open) await call(relay, link, '/control/open', { page: 'voice' })
+  if (open) await call(relay, link, '/control/open', { page: open === 'settings' || linked.length > 0 ? 'settings' : 'voice' })
+  if (open) await tell(relay, sessionID, linked, `Voice link on as ${link.name}.`)
+}
+
+/** Shows the operator a toast in OpenCode (through tui.js): what is wrong, or that all is well. A message to
+ * the session would reach the model at its next turn, so notices go over the plugin's RPC events instead. */
+async function tell(relay, sessionID, problems, fine) {
+  const message = problems.length > 0 ? problems.join(' ') : fine
+  const variant = problems.length > 0 ? 'warning' : 'success'
+  if (message) await relay.rpc?.events.emit('notice', { sessionID, message, variant }).catch(() => undefined)
 }
 
 async function stop(relay, link, route) {
@@ -81,6 +111,7 @@ async function stop(relay, link, route) {
   await call(relay, link, route, {})
 }
 
+/** True once the voice server answers, else why it could not start. */
 async function ready(relay) {
   return (await up(relay)) || (await start(relay))
 }
@@ -89,7 +120,12 @@ async function start(relay) {
   const args = ['run', '--frozen', '--no-dev', '--quiet', '--project', VOICE_PROJECT, SERVICE, 'start']
   const env = { ...process.env, VOICE_RELAY_OPENCODE_PORT: String(relay.ctx.options.port || 7870) }
   return new Promise(resolve => {
-    execFile('uv', args, { cwd: VOICE_PROJECT, env, timeout: START_MS }, error => resolve(error === null))
+    execFile('uv', args, { cwd: VOICE_PROJECT, env, timeout: START_MS }, (error, stdout, stderr) => {
+      if (error === null) return resolve(true)
+      if (error.code === 'ENOENT') return resolve(`Install uv to run the voice server: ${UV}`)
+      const said = `${stderr}\n${stdout}`.trim().split('\n').at(-1)
+      resolve(`The voice server did not start: ${said || error.message}`)
+    })
   })
 }
 
@@ -98,9 +134,10 @@ async function linkSession(relay, link) {
   const cwd = session?.location?.directory ?? relay.ctx.location?.directory ?? process.cwd()
   const folder = cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? 'session'
   const reply = await call(relay, link, '/session/link', { name: folder, cwd })
-  if (reply.status !== 200) return false
-  link.name = JSON.parse(reply.text).name
-  return true
+  if (reply.status !== 200) return undefined
+  const linked = JSON.parse(reply.text)
+  link.name = linked.name
+  return linked.problems ?? []
 }
 
 async function poll(relay, link) {
@@ -109,7 +146,7 @@ async function poll(relay, link) {
     const { status, text } = await call(relay, link, '/session/next')
     if (!link.on || !relay.alive) break
     if (status === 409) {
-      if (!(await linkSession(relay, link))) await pause(RETRY_MS)
+      if ((await linkSession(relay, link)) === undefined) await pause(RETRY_MS)
     } else if (status === 200) {
       await run(relay, JSON.parse(text), link).catch(() => undefined)
     } else if (status !== 204) {
