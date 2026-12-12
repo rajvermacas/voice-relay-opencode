@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 
 from voice_relay_opencode.bridge import REPORTS, Bridge, UnknownSession
 from voice_relay_opencode.config import SERVICE
+from voice_relay_opencode.launcher import Launcher
 
 if TYPE_CHECKING:  # the voice pipeline loads Pipecat and its models; tests of the bridge do without it
     from voice_relay_opencode.voice import Voice
@@ -33,6 +34,7 @@ def create_app(
     poll: float = POLL_SECONDS,
     quit: Callable[[], None] = lambda: None,
     voice: Voice | None = None,
+    launcher: Launcher | None = None,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=_lifespan(voice))
 
@@ -54,6 +56,13 @@ def create_app(
 
     _session_routes(app, bridge, poll)
     _control_routes(app, bridge, quit)
+
+    @app.post("/session/claim")
+    async def claim(request: Request) -> dict[str, bool]:
+        """Asks whether this server opened the session, so its plugin links it without a /voice-relay."""
+        cwd = _text(await _body(request), "cwd")
+        return {"claimed": launcher is not None and launcher.claim(_session_id(request), cwd)}
+
     if voice is not None:
         _voice_routes(app, voice)
 

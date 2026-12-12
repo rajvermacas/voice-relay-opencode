@@ -14,6 +14,7 @@ import uvicorn
 from voice_relay_opencode.app import create_app
 from voice_relay_opencode.bridge import Bridge
 from voice_relay_opencode.config import HOME, PORT, SERVICE, token
+from voice_relay_opencode.launcher import Launcher
 
 START_SECONDS = 20.0
 
@@ -33,9 +34,10 @@ def serve() -> int:
     from voice_relay_opencode.agent import Agent  # noqa: PLC0415 - Pipecat loads only when the server runs
     from voice_relay_opencode.voice import Voice  # noqa: PLC0415
 
-    bridge = Bridge()
-    voice = Voice(Agent(bridge))
-    config.app = create_app(bridge, token(), quit=lambda: setattr(server, "should_exit", True), voice=voice)
+    bridge, launcher = Bridge(), Launcher()
+    voice = Voice(Agent(bridge, launcher))
+    stop = lambda: setattr(server, "should_exit", True)  # noqa: E731
+    config.app = create_app(bridge, token(), quit=stop, voice=voice, launcher=launcher)
     server.run()
     return 0
 

@@ -27,9 +27,9 @@ const EVENTS = [
 ]
 
 export default {
-  id: 'voice-relay',
+  id: 'voice-relay-opencode',
   async setup(ctx) {
-    const relay = { ctx, base: `http://127.0.0.1:${ctx.options.port || 7870}`, links: new Map(), alive: true }
+    const relay = { ctx, base: `http://127.0.0.1:${ctx.options.port || 7870}`, links: new Map(), asked: new Set(), alive: true }
     await ctx.command.transform(editor =>
       editor.add({
         name: 'voice-relay',
@@ -128,10 +128,20 @@ async function run(relay, command, link) {
 /** Tells the next prompt that a voice abort cut the last turn short, and reports typed prompts to the voice agent. */
 function submitted(relay, e) {
   const link = relay.links.get(e.sessionID)
-  if (!link?.on) return
+  if (!link?.on) return void claim(relay, e.sessionID)
   if (link.stopped) e.prompt.text = `${STOPPED}\n\n${e.prompt.text}`
   link.stopped = false
   if (e.metadata?.source !== SOURCE && e.prompt.text.trim() !== '') void report(relay, link, 'typed', e.prompt.text)
+}
+
+/** Links a session the voice server opened (by voice) at its first prompt. Asks once per session, and only a
+ * server that already runs: a session nobody opened by voice costs one refused local connection. */
+async function claim(relay, sessionID) {
+  if (relay.asked.has(sessionID)) return
+  relay.asked.add(sessionID)
+  const cwd = relay.ctx.location?.directory ?? process.cwd()
+  const reply = await call(relay, { sessionID }, '/session/claim', { cwd })
+  if (reply.status === 200 && JSON.parse(reply.text).claimed) await connect(relay, sessionID)
 }
 
 async function watch(relay, events) {

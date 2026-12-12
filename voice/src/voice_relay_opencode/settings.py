@@ -25,6 +25,10 @@ class Settings:
     openrouter_api_key: str = ""
     llm_model: str = "anthropic/claude-haiku-5.5"
     tts_voice: str = "af_heart"
+    projects: str = "~/Projects"  # where open_session looks for project folders; several split by ":"
+
+    def project_roots(self) -> list[Path]:
+        return [Path(part).expanduser() for part in self.projects.split(os.pathsep) if part.strip()]
 
 
 KEYS = {field.name: field.name.upper() for field in fields(Settings)}  # field -> line name in settings.env

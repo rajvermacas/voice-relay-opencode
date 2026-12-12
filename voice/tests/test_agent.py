@@ -6,6 +6,7 @@ import pytest
 
 from voice_relay_opencode.agent import Agent, note
 from voice_relay_opencode.bridge import Bridge, Event
+from voice_relay_opencode.launcher import Launcher
 from voice_relay_opencode.settings import Settings, load, save
 
 
@@ -18,7 +19,7 @@ def anyio_backend() -> str:
 async def test_tools_reach_the_named_session() -> None:
     bridge = Bridge()
     bridge.link("ses_a", "api", "/p/api")
-    agent = Agent(bridge)
+    agent = Agent(bridge, Launcher(lambda folder, command: None))
 
     assert await agent.call("send_task", {"session": "api", "task": "run the tests"}) == {"sent_to": "api"}
     assert await bridge.next("ses_a", 1) == {"kind": "task", "text": "run the tests"}
@@ -30,7 +31,7 @@ async def test_tools_reach_the_named_session() -> None:
 
 @pytest.mark.anyio
 async def test_tool_errors_come_back_as_words() -> None:
-    agent = Agent(Bridge())
+    agent = Agent(Bridge(), Launcher(lambda folder, command: None))
     unknown = await agent.call("send_task", {"session": "web", "task": "x"})
     assert "no single linked session" in unknown["error"]
     assert await agent.call("send_task", {"task": "x"}) == {"error": "missing argument session"}

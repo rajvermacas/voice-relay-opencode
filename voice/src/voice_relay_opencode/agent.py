@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 
+from voice_relay_opencode import settings as settings_module
 from voice_relay_opencode.bridge import Bridge, Event, UnknownSession
+from voice_relay_opencode.launcher import LaunchError, Launcher
+from voice_relay_opencode.settings import Settings
 
 PROMPT = (Path(__file__).parent / "prompt.md").read_text()
 ANSWER_CHARS = 3_000
@@ -25,6 +29,17 @@ TOOLS = [
     ),
     FunctionSchema("stop_turn", "Stop the work a session is doing now.", _SESSION, ["session"]),
     FunctionSchema("read_session", "The recent conversation of a session, to answer questions about it.", _SESSION, ["session"]),
+    FunctionSchema(
+        "open_session",
+        "Open OpenCode in a new terminal in a project folder, as a new session or continuing the last one there. "
+        "It links to the voice by itself.",
+        {
+            "folder": {"type": "string", "description": "The project folder's name as the operator said it."},
+            "task": {"type": "string", "description": "A first task for the session, if the operator gave one."},
+            "resume": {"type": "boolean", "description": "True to continue the last conversation in that folder."},
+        },
+        ["folder"],
+    ),
 ]
 
 Handler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -33,25 +48,24 @@ Handler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 class Agent:
     """Runs the tools the voice model calls, and turns session reports into notes for it."""
 
-    def __init__(self, bridge: Bridge) -> None:
+    def __init__(self, bridge: Bridge, launcher: Launcher, load: Callable[[], Settings] = settings_module.load) -> None:
         self.bridge = bridge
+        self.launcher = launcher
+        self.load = load
         self.tools: list[FunctionSchema] = list(TOOLS)
         self.handlers: dict[str, Handler] = {
             "list_sessions": self._list,
             "send_task": self._send,
             "stop_turn": self._stop,
             "read_session": self._read,
+            "open_session": self._open,
         }
 
-    def add_tool(self, schema: FunctionSchema, handler: Handler) -> None:
-        self.tools.append(schema)
-        self.handlers[schema.name] = handler
-
     async def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        """One tool call. A wrong session name or a missing argument comes back as an error the model can say."""
+        """One tool call. A wrong name, folder or missing argument comes back as an error the model can say."""
         try:
             return await self.handlers[name](arguments)
-        except (UnknownSession, KeyError, TimeoutError) as error:
+        except (UnknownSession, LaunchError, KeyError, TimeoutError) as error:
             return {"error": _reason(error)}
 
     async def _list(self, _: dict[str, Any]) -> dict[str, Any]:
@@ -65,6 +79,14 @@ class Agent:
 
     async def _read(self, arguments: dict[str, Any]) -> dict[str, Any]:
         return {"history": await self.bridge.history(arguments["session"]) or "(no messages yet)"}
+
+    async def _open(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        linked = [Path(session.cwd).parent for session in self.bridge.sessions.values()]
+        folder = self.launcher.find(arguments["folder"], [*self.load().project_roots(), *linked])
+        task, resume = str(arguments.get("task") or ""), bool(arguments.get("resume"))
+        await asyncio.to_thread(self.launcher.open, folder, task=task, resume=resume)
+        when = "now, with its first task" if task.strip() else "when the operator sends its first prompt"
+        return {"opened": folder.name, "folder": str(folder), "resumed": resume, "links": when}
 
 
 def note(event: Event) -> tuple[str, bool]:
