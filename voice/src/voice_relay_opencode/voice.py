@@ -46,8 +46,11 @@ class Voice:
     def __init__(self, agent: Agent, load: Any = settings_module.load) -> None:
         self.agent = agent
         self.load = load
-        self.handler = SmallWebRTCRequestHandler(connection_mode=ConnectionMode.SINGLE)
+        # One voice window at a time, but the newest wins: Pipecat's SINGLE mode would refuse it instead, and a
+        # tab that died without closing would then lock every new window out.
+        self.handler = SmallWebRTCRequestHandler(connection_mode=ConnectionMode.MULTIPLE)
         self.worker: PipelineWorker | None = None
+        self.connection: SmallWebRTCConnection | None = None
         self.context: LLMContext | None = None  # the last window's conversation, shown until the next one starts
         self.pending: deque[str] = deque(maxlen=PENDING)
 
@@ -72,8 +75,11 @@ class Voice:
         return await self.handler.handle_web_request(request, self._connected)
 
     async def _connected(self, connection: SmallWebRTCConnection) -> None:
+        old, self.connection = self.connection, connection
         if self.worker is not None:
             await self.worker.cancel(reason="a new voice window connected")
+        if old is not None:
+            await old.disconnect()
         asyncio.get_running_loop().create_task(self._run(connection))
 
     async def _run(self, connection: SmallWebRTCConnection) -> None:
