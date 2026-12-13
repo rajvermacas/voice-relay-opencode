@@ -4,9 +4,11 @@ news it hears. Progress waits for a quiet conversation and the narration interva
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +38,7 @@ LINKED = "Sessions linked now: {names}."
 QUOTE = 'The operator says, through the voice link: "{text}"'
 QUIET_SECONDS = 1.5
 REPLY_SECONDS = 4.0  # a message that runs the LLM: its spoken reply starts within this time
+HOLD_SECONDS = 20.0  # at most this long for the reply in progress: inside the mod's 30 s request
 RESUMED = "{agent} and its last conversation"
 OPENED = "opened a new terminal with {what} in {folder}. It links in a few seconds as {folder}."
 HELD = " The task goes to it once it links."
@@ -154,6 +157,9 @@ class Bridge:
         self._narration: asyncio.Task[None] | None = None
         self._quiet = asyncio.Event()
         self._quiet.set()
+        self._recorded = asyncio.Event()  # set while no reply of the voice agent is in progress
+        self._recorded.set()
+        self._delivering = asyncio.Lock()  # one held answer at a time, each after the last reply
         self._notices: set[asyncio.Task[bool]] = set()
 
     def register(self, llm: LLMService[Any]) -> None:
@@ -165,6 +171,7 @@ class Bridge:
 
     def attach(self, worker: PipelineWorker) -> None:
         self._worker = worker
+        self._recorded.set()  # a new window has no reply in progress yet
         for session in self.sessions.all():
             session.want_history()
         tracker = worker.turn_tracking_observer
@@ -181,10 +188,22 @@ class Bridge:
             if self._worker is worker:
                 self._quiet.set()
 
+    def replying(self, worker: PipelineWorker) -> None:
+        """This window's voice agent began a reply: answers wait until it is spoken and recorded.
+        Another window's notice, such as one shutting down, is ignored."""
+        if self._worker is worker:
+            self._recorded.clear()
+
+    def recorded(self, worker: PipelineWorker) -> None:
+        """This window's reply is in its context now, so the next answer's run sees it."""
+        if self._worker is worker:
+            self._recorded.set()
+
     def detach(self, worker: PipelineWorker) -> None:
         if self._worker is worker:
             self._worker = None
             self._quiet.set()
+            self._recorded.set()
             self._drop()
 
     def voice(self) -> bool:
@@ -249,7 +268,10 @@ class Bridge:
         for that proof: this update, run through the model, is the only place it can come from."""
         closing = session_id in self.sessions and self.sessions[session_id].closing
         if self.sessions.unlink(session_id):
-            await self._append(self.linked_line(), run=closing)
+            if closing:  # run through the model: wait for the reply in progress, as answers do
+                await self._deliver(self.linked_line())
+            else:
+                await self._append(self.linked_line(), run=False)
 
     def progress(self, session: Session, line: str) -> None:
         if session.closing:
@@ -316,7 +338,7 @@ class Bridge:
         self._drop(session)
         if stopped:  # the operator asked for it and heard it confirmed
             return True, "not forwarded: the operator's stop, already confirmed"
-        delivered = await self._append(
+        delivered = await self._deliver(
             ANSWER.format(agent=session.agent, name=session.name, answer=text)
         )
         return delivered, "forwarded to the voice agent" if delivered else "lost: no voice agent"
@@ -327,8 +349,9 @@ class Bridge:
         session.waiting = True
         session.note(f"Waits for approval: {action}")
         self._drop(session)
-        return await self._append(
-            WAITING.format(agent=session.agent, name=session.name, action=action)
+        return await self._deliver(
+            WAITING.format(agent=session.agent, name=session.name, action=action),
+            still=lambda: session.waiting and not session.closing,  # not approved meanwhile
         )
 
     async def _send_task(self, params: FunctionCallParams) -> None:
@@ -502,6 +525,32 @@ class Bridge:
         task = asyncio.create_task(self._append(content, run=False))
         self._notices.add(task)
         task.add_done_callback(self._notices.discard)
+
+    async def _deliver(self, content: str, still: Callable[[], bool] = lambda: True) -> bool:
+        """Appends a message that runs the voice agent (an answer, an approval request, a closed
+        session) once its reply in progress is spoken and recorded. A reply enters the context
+        only as it plays, so a run started mid-reply would not see it and would relay the earlier
+        answer again. The whole hold, queue included, lasts at most HOLD_SECONDS, so the caller's
+        request stays inside the mod's limit. `still` is asked after the hold: a message that no
+        longer holds, such as an approval already given, is dropped."""
+        if self._worker is None:
+            return False  # no voice agent: lost at once, never held
+        queued = False
+        with contextlib.suppress(TimeoutError):  # a reply that never records cannot hold it
+            async with asyncio.timeout(HOLD_SECONDS):
+                await self._delivering.acquire()
+                queued = True
+                await self._recorded.wait()
+        try:
+            if self._worker is None:
+                return False
+            if not still():
+                return True  # outdated while it waited: saying it now would be wrong
+            self._recorded.clear()  # this message's own reply is on its way: the next one waits
+            return await self._append(content)
+        finally:
+            if queued:
+                self._delivering.release()
 
     async def _append(self, content: str, *, run: bool = True) -> bool:
         worker = self._worker

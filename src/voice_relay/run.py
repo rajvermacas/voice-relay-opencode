@@ -121,10 +121,15 @@ async def bot(runner_args: RunnerArguments) -> None:
     ) -> None:
         HISTORY.add("you", message.content or "")
 
+    @assistant.event_handler("on_assistant_turn_started")
+    async def _on_assistant_turn_started(aggregator: object) -> None:
+        BRIDGE.replying(worker)
+
     @assistant.event_handler("on_assistant_turn_stopped")
     async def _on_assistant_turn_stopped(
         aggregator: object, message: AssistantTurnStoppedMessage
     ) -> None:
+        BRIDGE.recorded(worker)
         if greeting["pending"]:
             greeting["pending"] = False
             return

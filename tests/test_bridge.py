@@ -593,7 +593,9 @@ async def test_an_answer_id_reaches_the_voice_agent_once_and_each_copy_is_logged
     try:
         assert await bridge.answer(shop, "done", peer="127.0.0.1:5001", answer_id="msg_A")
         assert await bridge.answer(shop, "done", peer="127.0.0.1:5002", answer_id="msg_A")  # a copy
+        bridge.recorded(bridge._worker)  # type: ignore[arg-type]  # the reply to the first answer
         assert await bridge.answer(shop, "done", answer_id="msg_B")  # the next turn, same words
+        bridge.recorded(bridge._worker)  # type: ignore[arg-type]
         assert await bridge.answer(shop, "done")  # Claude Code sends no id: always forwarded
     finally:
         logger.remove(sink)
@@ -629,3 +631,82 @@ async def test_an_answer_whose_forwarding_fails_can_still_arrive_from_another_co
     assert "msg_A" not in shop.answers
     bridge._answer = real  # type: ignore[method-assign]
     assert await bridge.answer(shop, "done", answer_id="msg_A")  # the next copy gets through
+
+
+async def test_an_answer_waits_until_the_reply_in_progress_is_recorded() -> None:
+    bridge, worker = await voiced("shop", "api")
+    assert await bridge.answer(bridge.sessions["shop"], "images: partly possible")
+    assert len(worker.frames) == 1  # nothing in progress: delivered at once
+    later = asyncio.create_task(bridge.answer(bridge.sessions["api"], "diagram rebuilt"))
+    await asyncio.sleep(0.05)
+    assert len(worker.frames) == 1, "held while the reply to the first answer still plays"
+    bridge.recorded(worker)  # type: ignore[arg-type]  # that reply is spoken and recorded now
+    assert await later
+    assert len(worker.frames) == 2  # so the run for the second answer sees the first was relayed
+
+
+async def test_a_held_answer_is_lost_when_the_voice_window_goes() -> None:
+    bridge, worker = await voiced("shop")
+    bridge.replying(worker)  # type: ignore[arg-type]  # the voice agent is answering the operator
+    held = asyncio.create_task(bridge.answer(bridge.sessions["shop"], "done"))
+    await asyncio.sleep(0.05)
+    bridge.detach(bridge._worker)  # type: ignore[arg-type]
+    assert not await held  # not stuck: reported lost, as with no voice agent
+    assert worker.frames == []
+
+
+async def test_an_old_window_shutting_down_does_not_release_a_held_answer() -> None:
+    bridge, worker = await voiced("shop")
+    old = Worker()
+    bridge.replying(worker)  # type: ignore[arg-type]  # the current window's agent is speaking
+    held = asyncio.create_task(bridge.answer(bridge.sessions["shop"], "done"))
+    await asyncio.sleep(0.05)
+    bridge.recorded(old)  # type: ignore[arg-type]  # a closing window's last notice
+    await asyncio.sleep(0.05)
+    assert worker.frames == [], "still held: that notice was another window's"
+    bridge.recorded(worker)  # type: ignore[arg-type]
+    assert await held
+    assert len(worker.frames) == 1
+
+
+async def test_an_approval_request_also_waits_for_the_reply_in_progress() -> None:
+    bridge, worker = await voiced("shop")
+    bridge.replying(worker)  # type: ignore[arg-type]
+    held = asyncio.create_task(bridge.waiting(bridge.sessions["shop"], "run make lint"))
+    await asyncio.sleep(0.05)
+    assert worker.frames == []
+    bridge.recorded(worker)  # type: ignore[arg-type]
+    assert await held
+    assert len(worker.frames) == 1
+
+
+async def test_with_no_voice_window_an_answer_is_lost_at_once() -> None:
+    bridge = Bridge(interval=0)
+    session = bridge.sessions.link("ses_1", "shop", "/work/shop", OPENCODE)[0]
+    bridge._recorded.clear()  # a reply was in progress when the window went
+    assert not await asyncio.wait_for(bridge.answer(session, "done"), timeout=1)
+
+
+async def test_an_approval_given_while_held_is_not_announced() -> None:
+    bridge, worker = await voiced("shop")
+    shop = bridge.sessions["shop"]
+    bridge.replying(worker)  # type: ignore[arg-type]
+    held = asyncio.create_task(bridge.waiting(shop, "run make lint"))
+    await asyncio.sleep(0.05)
+    bridge.progress(shop, "runs make lint")  # approved at the screen: the work goes on
+    bridge.recorded(worker)  # type: ignore[arg-type]
+    assert await held
+    assert worker.frames == []  # announcing it now would be false
+
+
+async def test_the_hold_limit_covers_the_queue_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bridge_module, "HOLD_SECONDS", 0.2)
+    bridge, worker = await voiced("shop", "api")
+    bridge.replying(worker)  # type: ignore[arg-type]  # a reply that never records
+    start = asyncio.get_running_loop().time()
+    first = asyncio.create_task(bridge.answer(bridge.sessions["shop"], "one"))
+    second = asyncio.create_task(bridge.answer(bridge.sessions["api"], "two"))
+    assert await first and await second
+    elapsed = asyncio.get_running_loop().time() - start
+    assert elapsed < 0.35, f"both delivered within one limit, not one each: {elapsed:.2f}s"
+    assert len(worker.frames) == 2
