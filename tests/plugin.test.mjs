@@ -3,7 +3,7 @@
 // Run with: node --test tests/plugin.test.mjs
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -23,6 +23,7 @@ function fake() {
     interrupts: 0,
     queue: [],
     waiters: [],
+    answers: [], // the bodies posted to /claude/answer
     hangInterrupt: false,
     release: undefined,
   }
@@ -40,6 +41,10 @@ function fake() {
       state.linked = true
       state.linkCalls += 1
       return json(200, { name: 'Projects' })
+    }
+    if (route === '/claude/answer') {
+      state.answers.push(JSON.parse(init.body))
+      return json(200, { delivered: true })
     }
     if (route === '/claude/unlink') {
       state.linked = false
@@ -129,6 +134,105 @@ test('a plugin reload links its sessions again', async () => {
   for (let tries = 0; tries < 20 && (await links()).length > 0; tries += 1) await sleep(200)
   assert.deepEqual(await links(), [], 'an explicit close is forgotten, so a reload cannot relink it')
   await second()
+})
+
+test('an answer carries its final text\'s message id, or the turn-ended event\'s id without one', async () => {
+  const relay = fake()
+  const done = await plugin.setup(relay.ctx)
+  await relay.run('')
+  await sleep(200)
+  const turn = events => events.forEach(event => relay.push({ ...event, data: { sessionID: 'ses_1', ...event.data } }))
+  turn([
+    { type: 'session.execution.started', id: 'evt_1' },
+    { type: 'session.text.ended', id: 'evt_2', data: { assistantMessageID: 'msg_A', ordinal: 0, text: 'ok' } },
+    { type: 'session.execution.succeeded', id: 'evt_3' },
+  ])
+  turn([
+    { type: 'session.execution.started', id: 'evt_4' },
+    { type: 'session.execution.interrupted', id: 'evt_5' },
+  ])
+  for (let tries = 0; tries < 20 && relay.state.answers.length < 2; tries += 1) await sleep(100)
+  assert.deepEqual(relay.state.answers.map(body => body.id), ['msg_A', 'evt_5'])
+  assert.equal(relay.state.answers[0].answer, 'ok')
+  await done()
+  relay.state.linked = false // end the fake's long poll
+  relay.wake()
+})
+
+test('an event the log cannot hold does not stop the answers', async () => {
+  const relay = fake()
+  const done = await plugin.setup(relay.ctx)
+  await relay.run('')
+  await sleep(200)
+  const before = relay.state.answers.length
+  relay.push({ type: 'session.execution.started', id: 'evt_b1', data: { sessionID: 'ses_1', size: 1n } }) // a BigInt
+  relay.push({ type: 'session.text.ended', id: 'evt_b2', data: { sessionID: 'ses_1', assistantMessageID: 'msg_B', ordinal: 0, text: 'still here' } })
+  relay.push({ type: 'session.execution.succeeded', id: 'evt_b3', data: { sessionID: 'ses_1' } })
+  for (let tries = 0; tries < 20 && relay.state.answers.length === before; tries += 1) await sleep(100)
+  assert.deepEqual(relay.state.answers.slice(before), [{ answer: 'still here', id: 'msg_B' }])
+  await done()
+  relay.state.linked = false
+  relay.wake()
+})
+
+test('an instance for another folder leaves the session to its own instance', async () => {
+  const relay = fake()
+  // OpenCode opened a second folder: a second plugin instance, reading the same links file
+  const elsewhere = { ...relay.ctx, location: { directory: '/work/Elsewhere' } }
+  const links = () => readFile(path.join(home, 'opencode-links.json'), 'utf8').then(JSON.parse, () => [])
+  await writeFile(path.join(home, 'opencode-links.json'), JSON.stringify(['ses_1']))
+  const theirs = await plugin.setup(elsewhere)
+  await sleep(300)
+  assert.equal(relay.state.linkCalls, 0, 'the other folder\'s instance did not link it, so it posts no answers')
+  assert.deepEqual(await links(), ['ses_1'], 'and it kept the link for the owner')
+  const mine = await plugin.setup(relay.ctx)
+  await sleep(300)
+  assert.equal(relay.state.linkCalls, 1, 'the session\'s own instance linked it again')
+  const decisions = (await readFile(path.join(home, 'event-probe.jsonl'), 'utf8'))
+    .split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(line => line.type === 'relink')
+  assert.deepEqual(decisions.slice(-2).map(line => line.decision.split(':')[0]), ['skipped', 'linked'], 'each decision is logged')
+  await theirs()
+  await mine()
+  relay.state.linked = false // end the fake's long poll, as a close does in the other tests
+  relay.wake()
+})
+
+test('the folder check sees through a symlink to the same folder', async () => {
+  const relay = fake()
+  const real = path.join(home, 'Project')
+  const linked = path.join(home, 'project-link')
+  await mkdir(real, { recursive: true })
+  await symlink(real, linked).catch(() => undefined)
+  const viaLink = {
+    ...relay.ctx,
+    location: { directory: linked },
+    session: { ...relay.ctx.session, get: async () => ({ location: { directory: real } }) },
+  }
+  await writeFile(path.join(home, 'opencode-links.json'), JSON.stringify(['ses_1']))
+  const done = await plugin.setup(viaLink)
+  await sleep(300)
+  assert.equal(relay.state.linkCalls, 1, 'the instance opened through the symlink owns the session')
+  await done()
+  relay.state.linked = false // end the fake's long poll
+  relay.wake()
+})
+
+test('a full event log moves aside before the next line', async () => {
+  const relay = fake()
+  const log = path.join(home, 'event-probe.jsonl')
+  await writeFile(`${log}.1`, 'older')
+  await writeFile(log, 'x'.repeat(20 * 1024 * 1024))
+  const done = await plugin.setup(relay.ctx)
+  await relay.run('')
+  await sleep(200)
+  relay.push({ type: 'session.execution.started', id: 'evt_9', data: { sessionID: 'ses_1' } })
+  await sleep(300)
+  assert.equal((await stat(`${log}.1`)).size, 20 * 1024 * 1024, 'the full log moved to .1')
+  assert.ok((await stat(log)).size < 10_000, 'and a fresh log began')
+  assert.equal(await readFile(`${log}.2`, 'utf8'), 'older', 'the older rotation is kept as .2')
+  await done()
+  relay.state.linked = false
+  relay.wake()
 })
 
 test('a session closed by voice while the plugin missed the close stays closed, even after a reload', async () => {

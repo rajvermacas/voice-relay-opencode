@@ -139,7 +139,12 @@ def mount(
     @app.post("/claude/answer")
     async def answer(request: Request) -> Response:
         session, body = linked(request), await _body(request)
-        return _delivered(await bridge.answer(session, _text(body, "answer")), "answer")
+        peer = f"{request.client.host}:{request.client.port}" if request.client else ""
+        answer_id = _text(body, "id", "")  # OpenCode's message or event id; Claude Code sends none
+        delivered = await bridge.answer(
+            session, _text(body, "answer"), peer=peer, answer_id=answer_id
+        )
+        return _delivered(delivered, "answer")
 
     @app.get("/desktop/state")
     async def state(request: Request) -> Response:

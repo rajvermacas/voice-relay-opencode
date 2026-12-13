@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI
+from loguru import logger
 from pipecat.frames.frames import Frame
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_context_summarizer import SummaryAppliedEvent
@@ -22,7 +23,7 @@ from voice_relay.bridge import QUOTE, STOPPED, Bridge
 from voice_relay.history import COMPACTED, History
 from voice_relay.processors import Microphone
 from voice_relay.run import compacted
-from voice_relay.sessions import ABORT, CLAUDE, CLOSE, CONTEXT, TASK
+from voice_relay.sessions import ABORT, CLAUDE, CLOSE, CONTEXT, OPENCODE, TASK
 from voice_relay.settings import Service
 
 TOKEN = "secret"
@@ -582,3 +583,49 @@ def test_the_compaction_marker_counts_messages_in_plain_english() -> None:
 
     assert marker(1) == "Compacted here: 1 older message summarized, the newest 12 kept"
     assert marker(18) == "Compacted here: 18 older messages summarized, the newest 12 kept"
+
+
+async def test_an_answer_id_reaches_the_voice_agent_once_and_each_copy_is_logged() -> None:
+    bridge, worker = await voiced("shop")
+    shop = bridge.sessions["shop"]
+    lines: list[str] = []
+    sink = logger.add(lambda message: lines.append(message.record["message"]), level="INFO")
+    try:
+        assert await bridge.answer(shop, "done", peer="127.0.0.1:5001", answer_id="msg_A")
+        assert await bridge.answer(shop, "done", peer="127.0.0.1:5002", answer_id="msg_A")  # a copy
+        assert await bridge.answer(shop, "done", answer_id="msg_B")  # the next turn, same words
+        assert await bridge.answer(shop, "done")  # Claude Code sends no id: always forwarded
+    finally:
+        logger.remove(sink)
+    assert len(worker.frames) == 3
+    outcomes = [line.split(" -> ")[1] for line in lines if line.startswith("voice-relay: answer")]
+    assert outcomes == [
+        "forwarded to the voice agent",
+        "dropped: this answer already came",
+        "forwarded to the voice agent",
+        "forwarded to the voice agent",
+    ]
+    dropped = next(line for line in lines if "dropped" in line)
+    assert "answer msg_A from shop" in dropped and "via 127.0.0.1:5002" in dropped
+
+
+async def test_a_lost_answer_can_still_arrive_from_another_copy() -> None:
+    bridge = Bridge(interval=0)  # no voice agent yet: the first copy is lost
+    session = bridge.sessions.link("ses_1", "shop", "/work/shop", OPENCODE)[0]
+    assert not await bridge.answer(session, "done", answer_id="msg_A")
+    assert "msg_A" not in session.answers  # so a later copy is not dropped as a duplicate
+
+
+async def test_an_answer_whose_forwarding_fails_can_still_arrive_from_another_copy() -> None:
+    bridge, _ = await voiced("shop")
+    shop = bridge.sessions["shop"]
+
+    async def broken(session: object, text: str) -> tuple[bool, str]:
+        raise RuntimeError("the voice worker went away")
+
+    real, bridge._answer = bridge._answer, broken  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        await bridge.answer(shop, "done", answer_id="msg_A")
+    assert "msg_A" not in shop.answers
+    bridge._answer = real  # type: ignore[method-assign]
+    assert await bridge.answer(shop, "done", answer_id="msg_A")  # the next copy gets through

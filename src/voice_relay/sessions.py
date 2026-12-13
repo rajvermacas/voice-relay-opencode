@@ -6,11 +6,13 @@ import asyncio
 import json
 import re
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .settings import CONFIG_DIR
 
+ANSWER_IDS = 64  # the latest answer ids a session remembers, to drop a second copy
 TASK = "task"
 ABORT = "abort"
 CONTEXT = "context"
@@ -48,6 +50,7 @@ class Session:
     closing: bool = False  # the operator closed it by voice: unlink follows, reports drop
     last: str = ""  # the latest thing it did or was told, for the voice window
     last_at: float = 0.0  # when, in seconds since the epoch
+    answers: deque[str] = field(default_factory=lambda: deque(maxlen=ANSWER_IDS))  # ids heard
 
     def note(self, text: str) -> None:
         self.last, self.last_at = " ".join(text.split())[:NOTE_CHARS], time.time()

@@ -4,7 +4,7 @@
 // /voice-relay in a session. A session the voice agent opened links itself at its first prompt.
 // Options: "port" (7860), "root" (the folder that holds the voice server; this repo by default).
 import { execFile } from 'node:child_process'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -18,6 +18,8 @@ const HISTORY_CHARS = 24_000 // the newest messages of the session, about 6k tok
 const MESSAGE_CHARS = 4_000
 const TOKEN_FILE = path.join(process.env.VOICE_RELAY_HOME ?? path.join(homedir(), '.config/voice-relay'), 'token') // as the server finds it
 const LINKS_FILE = path.join(process.env.VOICE_RELAY_HOME ?? path.join(homedir(), '.config/voice-relay'), 'opencode-links.json') // the sessions to link again after a reload
+const EVENT_LOG = path.join(path.dirname(LINKS_FILE), 'event-probe.jsonl') // every subscribed event, for debugging
+const EVENT_LOG_BYTES = 20 * 1024 * 1024 // past this the log moves to .1, and an older .1 to .2: two kept, as for server.log
 const SERVER_ROOT = fileURLToPath(new URL('..', import.meta.url))
 const STOPPED = 'The operator stopped the previous request before it finished. Resume it only if this prompt asks for it.'
 const ABORTED = '(The operator stopped this turn before it finished.)'
@@ -122,9 +124,33 @@ async function relink(relay) {
   for (const sessionID of ids) {
     if (!relay.alive) return
     const session = await relay.ctx.session.get({ sessionID }).catch(() => undefined)
-    if (!session) await forget(sessionID) // the session is gone: nothing to link
-    else await connect(relay, sessionID, undefined, true).catch(() => undefined)
+    if (!session) {
+      writeLog({ type: 'relink', sessionID, folder: relay.ctx.location?.directory, decision: 'forgot: the session is gone' })
+      await forget(sessionID) // the session is gone: nothing to link
+      continue
+    }
+    const { owned, decision, mine, theirs } = await owns(relay, session)
+    writeLog({ type: 'relink', sessionID, folder: mine, sessionFolder: theirs, decision })
+    if (owned) await connect(relay, sessionID, undefined, true).catch(() => undefined)
   }
+}
+
+/**
+ * Decides whether this plugin instance serves the session's folder. OpenCode loads one instance per
+ * folder it opens, and all of them read the same links file: only the session's own instance may
+ * link it again, or each instance would poll for it and post its answer once more. Both folders
+ * are compared as real paths, so a symlink or another capitalization still matches; a subfolder
+ * does not, or the instance for the home folder would own every session under it. With either
+ * folder unknown it links, so the link is never lost, and the log says so.
+ */
+async function owns(relay, session) {
+  const mine = relay.ctx.location?.directory
+  const theirs = session.location?.directory
+  if (!mine || !theirs) return { owned: true, decision: 'linked: a folder is unknown, so every instance may link it', mine, theirs }
+  const [a, b] = await Promise.all([mine, theirs].map(folder => realpath(folder).catch(() => path.resolve(folder))))
+  return a === b
+    ? { owned: true, decision: 'linked: its folder is this instance\'s', mine: a, theirs: b }
+    : { owned: false, decision: 'skipped: another instance serves its folder', mine: a, theirs: b }
 }
 
 /** The sessions linked before a reload: an explicit off, close or delete removes one. */
@@ -280,8 +306,12 @@ async function submitted(relay, e) {
 }
 
 async function watch(relay, events) {
+  const copy = Math.random().toString(36).slice(2, 8) // names this plugin instance in the event log
   for await (const event of events) {
     if (!relay.alive) break // unloaded: a reload's new instance owns these sessions now
+    try {
+      logEvent(relay, copy, event)
+    } catch {} // an event too odd to describe is skipped: logging must never stop the answers
     const link = relay.links.get(event.data?.sessionID)
     if (link?.on) await observe(relay, link, event).catch(() => undefined)
     else if (relay.closing.has(event.data?.sessionID) && event.type === 'session.execution.started') {
@@ -291,9 +321,48 @@ async function watch(relay, events) {
   }
 }
 
-async function observe(relay, link, { type, data }) {
-  if (type === 'session.execution.started') Object.assign(link, { running: true, text: '', tools: [], names: new Map() })
-  else if (type === 'session.text.ended') link.text = data.text
+/**
+ * Appends every subscribed event to event-probe.jsonl, from every plugin instance, linked or not:
+ * its id, sequence and ids, so a duplicate answer can be traced to the instance and event behind it.
+ * Text and native payloads are left out; only the text's length is kept.
+ */
+function logEvent(relay, copy, event) {
+  const { text, native, input, ...data } = event.data ?? {}
+  const link = relay.links.get(data.sessionID)
+  const line = {
+    copy, folder: relay.ctx.location?.directory,
+    linked: Boolean(link?.on), type: event.type, id: event.id, durable: event.durable, data,
+    chars: text?.length, keys: Object.keys(event),
+  }
+  writeLog(line)
+}
+
+let logging = Promise.resolve() // one write at a time, so a rotation never races an append
+
+/**
+ * Appends one line to the event log, rotating a full log to .1 (and an older .1 to .2) first. Best effort:
+ * it never throws, so logging cannot stop the event loop or a relink.
+ */
+function writeLog(line) {
+  let entry
+  try {
+    entry = JSON.stringify({ at: new Date().toISOString(), pid: process.pid, ...line }) + '\n'
+  } catch (error) { // a value JSON cannot hold, such as a BigInt
+    entry = JSON.stringify({ at: new Date().toISOString(), pid: process.pid, type: line.type, unloggable: String(error) }) + '\n'
+  }
+  logging = logging.then(async () => {
+    const size = await stat(EVENT_LOG).then(info => info.size, () => 0)
+    if (size >= EVENT_LOG_BYTES) {
+      await rename(`${EVENT_LOG}.1`, `${EVENT_LOG}.2`).catch(() => undefined)
+      await rename(EVENT_LOG, `${EVENT_LOG}.1`).catch(() => undefined)
+    }
+    await appendFile(EVENT_LOG, entry)
+  }).catch(() => undefined)
+}
+
+async function observe(relay, link, { type, id, data }) {
+  if (type === 'session.execution.started') Object.assign(link, { running: true, text: '', message: '', tools: [], names: new Map() })
+  else if (type === 'session.text.ended') Object.assign(link, { text: data.text, message: data.assistantMessageID ?? '' })
   else if (type === 'session.tool.input.started') link.names.set(data.id, data.name)
   else if (type === 'session.tool.called') link.tools.push(`${link.names.get(data.id) ?? 'tool'} ${target(data.input)}`.trim())
   else if (type === 'session.step.ended' && data.finish === 'tool-calls') {
@@ -306,9 +375,13 @@ async function observe(relay, link, { type, data }) {
     await forget(link.sessionID)
     await stop(relay, link, '/claude/unlink')
   } else if (type.startsWith('session.execution.')) {
-    const answer = { succeeded: link.text.trim(), interrupted: ABORTED, failed: FAILED }[type.split('.').at(-1)]
-    Object.assign(link, { running: false, text: '', tools: [] })
-    if (answer) await call(relay, link, '/claude/answer', { answer })
+    const ending = type.split('.').at(-1)
+    const answer = { succeeded: link.text.trim(), interrupted: ABORTED, failed: FAILED }[ending]
+    // the same id in every plugin instance, so the bridge forwards one copy: the final text's
+    // message, or the turn-ended event itself when the turn ended without one
+    const answerID = (ending === 'succeeded' && link.message) || id || ''
+    Object.assign(link, { running: false, text: '', message: '', tools: [] })
+    if (answer) await call(relay, link, '/claude/answer', { answer, id: answerID })
   }
 }
 

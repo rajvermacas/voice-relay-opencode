@@ -4,11 +4,13 @@ news it hears. Progress waits for a quiet conversation and the narration interva
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 from pathlib import Path
 from typing import Any
 
+from loguru import logger
 from pipecat.adapters.schemas.function_schema import FunctionSchema
 from pipecat.frames.frames import LLMMessagesAppendFrame, LLMSummarizeContextFrame
 from pipecat.pipeline.worker import PipelineWorker
@@ -274,22 +276,50 @@ class Bridge:
             TYPED.format(agent=session.agent, name=session.name, text=text), run=False
         )
 
-    async def answer(self, session: Session, text: str) -> bool:
+    async def answer(
+        self, session: Session, text: str, *, peer: str = "", answer_id: str = ""
+    ) -> bool:
+        """Forwards a finished turn's final text to the voice agent. An answer carrying an id
+        (OpenCode's message or event id, the same in every plugin instance) is forwarded once: a
+        second copy of that id is acknowledged and dropped. Logs one line per answer (its id,
+        sender and outcome), so duplicates stand out."""
+        shown = answer_id or f"text:{hashlib.sha1(text.encode()).hexdigest()[:8]}"
+        sender = f" via {peer}" if peer else ""
+        tag = (
+            f"answer {shown} from {session.name} ({session.session_id or 'no id'}){sender}, "
+            f"{len(text)} chars"
+        )
+        if answer_id and answer_id in session.answers:
+            logger.warning("voice-relay: {} -> dropped: this answer already came", tag)
+            return True
+        if answer_id:
+            session.answers.append(answer_id)  # before the await, so a racing copy is dropped
+        delivered, outcome = False, "lost: forwarding failed"
+        try:
+            delivered, outcome = await self._answer(session, text)
+        finally:
+            if not delivered and answer_id in session.answers:
+                session.answers.remove(answer_id)  # lost: another copy may still deliver it
+            logger.info("voice-relay: {} -> {}", tag, outcome)
+        return delivered
+
+    async def _answer(self, session: Session, text: str) -> tuple[bool, str]:
         if session.closing:  # the operator closed it and heard it confirmed: say nothing more
             session.stopping = session.restarting = False
             session.running, session.waiting = False, False
             self._drop(session)
-            return True
+            return True, "dropped: the session is closing"
         stopped, restarting = session.stopping and text == STOPPED, session.restarting
         session.stopping = session.restarting = False
         session.running, session.waiting = stopped and restarting, False  # the next task waits
         session.note("Stopped." if stopped else text)
         self._drop(session)
         if stopped:  # the operator asked for it and heard it confirmed
-            return True
-        return await self._append(
+            return True, "not forwarded: the operator's stop, already confirmed"
+        delivered = await self._append(
             ANSWER.format(agent=session.agent, name=session.name, answer=text)
         )
+        return delivered, "forwarded to the voice agent" if delivered else "lost: no voice agent"
 
     async def waiting(self, session: Session, action: str) -> bool:
         if session.closing:
