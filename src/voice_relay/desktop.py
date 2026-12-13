@@ -10,9 +10,10 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -68,8 +69,15 @@ def launch() -> int:
     return 1
 
 
-def lifespan(app: FastAPI, *, port: int, active: Callable[[], bool]) -> None:
-    """Adds the log file, the tray process and the idle stop for the app's life."""
+def lifespan(
+    app: FastAPI,
+    *,
+    port: int,
+    active: Callable[[], bool],
+    end_sessions: Callable[[], Awaitable[None]],
+) -> None:
+    """Adds the log file, the tray process, the idle stop, and ending the voice sessions on
+    SIGINT or SIGTERM for the app's life."""
     outer = app.router.lifespan_context
 
     @asynccontextmanager
@@ -78,9 +86,11 @@ def lifespan(app: FastAPI, *, port: int, active: Callable[[], bool]) -> None:
         logging.getLogger("uvicorn.access").disabled = True  # the tray polls every 2 s
         tray = _tray(port)
         idle = asyncio.create_task(_idle_stop(active))
+        restore = _end_sessions_on_exit(end_sessions)
         try:
             yield
         finally:
+            restore()
             idle.cancel()
             if tray is not None and tray.poll() is None:
                 tray.terminate()
@@ -112,6 +122,42 @@ def show(url: str, *, window: bool) -> None:
 
 def stop() -> None:
     signal.raise_signal(signal.SIGINT)
+
+
+def _end_sessions_on_exit(end_sessions: Callable[[], Awaitable[None]]) -> Callable[[], None]:
+    """Chains onto uvicorn's SIGINT and SIGTERM handlers: uvicorn starts its graceful shutdown,
+    which waits with no limit for every background task, and a voice session is one (pipecat runs
+    it as the background task of the request that opened it). Ending the sessions lets the
+    shutdown finish. Gives a function that puts uvicorn's handlers back."""
+    if threading.current_thread() is not threading.main_thread():
+        return lambda: None  # signals can only be handled on the main thread
+    loop = asyncio.get_running_loop()
+    ending: set[asyncio.Task[None]] = set()
+
+    def end() -> None:
+        task = asyncio.ensure_future(end_sessions())
+        ending.add(task)
+        task.add_done_callback(ending.discard)
+
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+
+    def handler(signum: int, frame: Any) -> None:
+        earlier = previous[signal.Signals(signum)]
+        if callable(earlier):
+            earlier(signum, frame)  # uvicorn's own: it begins the shutdown
+        logger.info(
+            "voice-relay: {} received, ending the voice sessions", signal.Signals(signum).name
+        )
+        loop.call_soon_threadsafe(end)
+
+    for sig in previous:
+        signal.signal(sig, handler)
+
+    def restore() -> None:
+        for sig, earlier in previous.items():
+            signal.signal(sig, earlier)
+
+    return restore
 
 
 async def _idle_stop(active: Callable[[], bool]) -> None:

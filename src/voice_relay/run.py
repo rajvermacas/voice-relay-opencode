@@ -3,6 +3,7 @@ the mod, the tray and the settings page."""
 
 from __future__ import annotations
 
+import asyncio
 import sys
 
 from loguru import logger
@@ -29,6 +30,8 @@ from .history import COMPACTED, History, Line
 from .processors import Microphone, MuteGate, Preamble, Typed
 
 IDLE_SECONDS = 3600.0  # a Claude Code turn can run for minutes in silence
+RUNNERS: set[WorkerRunner] = set()  # the voice sessions running now, ended on shutdown
+STOPPING = asyncio.Event()  # set on shutdown: a session still setting up does not start
 POLL_SECONDS = 25.0  # under the 30 s limit of a mod's HTTP call
 
 BRIDGE = Bridge(interval=30.0)
@@ -141,12 +144,26 @@ async def bot(runner_args: RunnerArguments) -> None:
     ) -> None:
         HISTORY.add(COMPACTED, compacted(event))
 
+    if STOPPING.is_set():  # the server began stopping while this session set up
+        return
     BRIDGE.attach(worker)
+    RUNNERS.add(runner)  # no await since the check: end_sessions sees it or it never starts
     try:
         await runner.run()
     finally:
+        RUNNERS.discard(runner)
         BRIDGE.detach(worker)
         BRIDGE.context.reset()  # no window: the gauge waits for the next connection
+
+
+async def end_sessions() -> None:
+    """Ends every voice session, so a server shutting down has no session left to wait for. A
+    session still setting up sees STOPPING and does not start."""
+    STOPPING.set()
+    await asyncio.gather(
+        *(runner.cancel(reason="the server is stopping") for runner in list(RUNNERS)),
+        return_exceptions=True,
+    )
 
 
 def serve() -> None:
@@ -163,7 +180,7 @@ def serve() -> None:
         poll=POLL_SECONDS,
     )
     web.mount(app, token=token)
-    desktop.lifespan(app, port=port, active=BRIDGE.active)
+    desktop.lifespan(app, port=port, active=BRIDGE.active, end_sessions=end_sessions)
     for problem in settings.problems():
         logger.warning("voice-relay: {}", problem)
     sys.modules["__main__"].bot = bot  # type: ignore[attr-defined]  # the runner looks there
