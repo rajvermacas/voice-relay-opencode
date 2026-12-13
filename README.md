@@ -111,7 +111,7 @@ Next times, `/voice-relay` opens the window, and it connects by itself.
 
 Next times, the voice window connects by itself and shows the linked sessions, what each one does, and the conversation. Tap the microphone to mute. The gear opens the three parts again. If the window does not open by itself, open http://127.0.0.1:7860/voice.
 
-The conversation header shows about how much of the voice agent's own context is used out of its window, and how much is left. The window is the model's real size: the setting `VOICE_RELAY_LLM_WINDOW`, the size the server reports, or a known size, and never less than 200k. Older voice messages are summarized past 200k (`CONTEXT_TOKENS`). Each session card shows how many context tokens that session's last request carried, for OpenCode, whose local store keeps the figure; Claude Code sessions show none, since its mod API exposes no usage.
+The conversation header shows about how much of the voice agent's own context is used out of its budget, and how much is left. The budget is where older voice messages are summarized: 200k (`CONTEXT_TOKENS`), or 60% of a smaller model window, so the reply and the summary call still fit. The window is the setting `VOICE_RELAY_LLM_WINDOW`, the size the server reports, or a known size; an unknown window counts as 200k, for a 120k budget. The figure counts messages only, as the summary trigger does, not the prompt or tools. A dashed "Compacted here" line in the conversation marks each summary. Each session card shows how many context tokens that session's last request carried, for OpenCode, whose local store keeps the figure; Claude Code sessions show none, since its mod API exposes no usage.
 
 ### Several sessions
 
@@ -274,12 +274,12 @@ voice window ── WebRTC ── voice server (pipecat) ───┤
 ```
 
 - The plugin contains a Claude Code [mod](https://code.claude.com/docs/en/plugins/mods/overview) and a [pipecat](https://github.com/pipecat-ai/pipecat) voice server.
-- The voice LLM has four tools: `send_task`, `abort` with optional new instructions, `close_session`, and `open_session`. The mod in each linked session long-polls the server and submits each task to Claude Code as your prompt. `close_session` stops the turn like `abort`, then ends the link: the mod stops polling and unlinks, and the terminal stays open.
+- The voice LLM has five tools: `send_task`, `abort` with optional new instructions, `close_session`, `open_session`, and `compact_context`, which summarizes its older messages now when you ask. The mod in each linked session long-polls the server and submits each task to Claude Code as your prompt. `close_session` stops the turn like `abort`, then ends the link: the mod stops polling and unlinks, and the terminal stays open.
 - `/voice-relay` runs `voice-relay start`, which starts the server as a detached process and exits once it answers.
 - The mod reports each tool-calling step and each final answer back. Progress is spoken at most every 30 s (`VOICE_RELAY_NARRATION_SECONDS`), only in a pause, and never over you.
 - On connect, each mod sends the newest part of its visible session history, about 6k tokens, so the agent has context.
 - Context is append-only, so LLM servers can reuse their prompt cache. Claude models on OpenRouter get explicit cache points.
-- Past 40k tokens, the older messages are summarized and the newest 12 are kept.
+- Past the context budget (200k tokens, or less on a small model), the older messages are summarized and the newest 12 are kept.
 
 Security:
 

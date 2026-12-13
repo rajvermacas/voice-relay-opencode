@@ -8,14 +8,22 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI
+from pipecat.frames.frames import Frame
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_context_summarizer import SummaryAppliedEvent
+from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
+from pipecat.processors.frame_processor import FrameDirection
+from pipecat.tests.utils import SleepFrame, run_test
 
 from voice_relay import bridge as bridge_module
 from voice_relay import history as history_module
-from voice_relay import routes, sessions, terminal
+from voice_relay import routes, services, sessions, terminal
 from voice_relay.bridge import QUOTE, STOPPED, Bridge
-from voice_relay.history import History
+from voice_relay.history import COMPACTED, History
 from voice_relay.processors import Microphone
+from voice_relay.run import compacted
 from voice_relay.sessions import ABORT, CLAUDE, CLOSE, CONTEXT, TASK
+from voice_relay.settings import Service
 
 TOKEN = "secret"
 BASE = "http://127.0.0.1:7860"
@@ -496,3 +504,81 @@ def test_a_reconnect_gives_the_agent_its_conversation_back_and_new_starts_clean(
     assert history.begin() == []  # the reconnect after it keeps the new, empty conversation
     history.add("you", "Hello again")
     assert [c["title"] for c in history.conversations()] == ["Hello again", "My fruit is quince"]
+
+
+class _Llm:
+    """The voice LLM as a tool handler sees it: the frames it pushes on."""
+
+    def __init__(self) -> None:
+        self.pushed: list[tuple[Frame, FrameDirection]] = []
+
+    async def push_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        self.pushed.append((frame, direction))
+
+
+async def test_compact_context_says_a_short_conversation_has_nothing_to_compact() -> None:
+    call, llm = Call(), _Llm()
+    call.llm = llm  # type: ignore[attr-defined]
+    call.context = LLMContext(
+        messages=[{"role": "user", "content": f"turn {n}"} for n in range(12)]
+    )  # type: ignore[attr-defined]
+    await Bridge(interval=0)._compact(call)  # type: ignore[arg-type]
+    assert call.result.startswith("nothing to compact yet")
+    assert llm.pushed == []  # no summary request that would fail silently
+
+
+async def test_compact_context_replaces_the_older_voice_messages_with_a_summary() -> None:
+    turns = [{"role": "user", "content": f"turn {n}"} for n in range(30)]
+    context = LLMContext(messages=list(turns))
+    call, llm = Call(), _Llm()
+    call.llm, call.context = llm, context  # type: ignore[attr-defined]
+    await Bridge(interval=0)._compact(call)  # type: ignore[arg-type]
+    assert call.result.startswith("compacting")
+    [(request, direction)] = llm.pushed
+    assert direction is FrameDirection.DOWNSTREAM
+
+    params = services.context(Service(provider="compatible", url="http://127.0.0.1:9/v1"))
+    summarizer = params.auto_context_summarization_config.summary_config.llm  # type: ignore[union-attr]
+
+    async def summarize(frame: Any) -> tuple[str, int]:
+        return "the operator counted turns", len(frame.context.get_messages()) - 13
+
+    summarizer._generate_summary = summarize  # the summary model, without the network
+    await run_test(
+        LLMAssistantAggregator(context, params=params), frames_to_send=[request, SleepFrame(0.2)]
+    )
+
+    messages = context.get_messages()
+    assert "the operator counted turns" in str(messages[0]["content"])
+    assert messages[1:] == turns[-services.KEPT_MESSAGES :]  # the newest turns stay as they were
+
+
+def test_a_compaction_marks_the_board_but_not_the_agents_memory_or_titles(tmp_path: Path) -> None:
+    history = History(tmp_path / "history.jsonl")
+    history.begin()
+    history.add(COMPACTED, "Compacted here: 18 older messages summarized, the newest 12 kept")
+    history.add("you", "My fruit is quince")
+    shown = history.lines(history.current)
+    assert [line["who"] for line in shown] == [COMPACTED, "you"]  # the board draws the line
+    assert [line["who"] for line in History(tmp_path / "history.jsonl").begin()] == ["you"]
+    [listed] = history.conversations()
+    assert (listed["title"], listed["lines"]) == (
+        "My fruit is quince",
+        len(shown),
+    )  # pane and sidebar agree
+    assert history.conversations("compacted") == []  # the marker is not something said
+
+
+def test_the_compaction_marker_counts_messages_in_plain_english() -> None:
+    def marker(summarized: int) -> str:
+        return compacted(
+            SummaryAppliedEvent(
+                original_message_count=summarized + 12,
+                new_message_count=13,
+                summarized_message_count=summarized,
+                preserved_message_count=12,
+            )
+        )
+
+    assert marker(1) == "Compacted here: 1 older message summarized, the newest 12 kept"
+    assert marker(18) == "Compacted here: 18 older messages summarized, the newest 12 kept"

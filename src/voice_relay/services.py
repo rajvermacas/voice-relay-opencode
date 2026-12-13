@@ -219,9 +219,15 @@ def _plain(model: str) -> str:
     return name.removesuffix("-free")
 
 
+def budget(window: int | None) -> int:
+    """The voice context's working size: CONTEXT_TOKENS, or most of a smaller (or unknown) window.
+    Older messages are summarized past it, so the gauge shows it as the total."""
+    return min(CONTEXT_TOKENS, int((window or CONTEXT_TOKENS) * WINDOW_SHARE))
+
+
 def context(service: Service, *, window: int | None = None) -> LLMAssistantAggregatorParams:
-    """Summarizes the older messages once the context passes CONTEXT_TOKENS, or most of a
-    smaller server window. A size trigger only, so the cached prefix holds between summaries."""
+    """Summarizes the older messages once the context passes the budget. A size trigger only, so
+    the cached prefix holds between summaries."""
     summary = LLMContextSummaryConfig(
         target_context_tokens=SUMMARY_TOKENS,
         min_messages_after_summary=KEPT_MESSAGES,
@@ -232,7 +238,7 @@ def context(service: Service, *, window: int | None = None) -> LLMAssistantAggre
     return LLMAssistantAggregatorParams(
         enable_auto_context_summarization=True,
         auto_context_summarization_config=LLMAutoContextSummarizationConfig(
-            max_context_tokens=min(CONTEXT_TOKENS, int((window or CONTEXT_TOKENS) * WINDOW_SHARE)),
+            max_context_tokens=budget(window),
             max_unsummarized_messages=None,
             summary_config=summary,
         ),

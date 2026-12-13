@@ -12,15 +12,15 @@ from voice_relay.context import Voice
 from voice_relay.sessions import CLAUDE, OPENCODE
 
 
-def test_the_voice_gauge_counts_its_messages_against_its_window() -> None:
+def test_the_voice_gauge_counts_its_messages_against_its_budget() -> None:
     voice = Voice()
     assert voice.state() is None  # no voice window yet
-    voice.begin(40_000, [{"role": "user", "content": "x" * 400}], prompt="y" * 400)
-    assert voice.state() == {"used": 208, "total": 40000}  # the message, the prompt, the framing
+    voice.begin(40_000, [{"role": "user", "content": "x" * 400}])
+    assert voice.state() == {"used": 104, "total": 40000}  # the message and its framing
     voice.bind(
         _Context([{"role": "user", "content": "x" * 400}, {"role": "agent", "content": "y" * 800}])
     )
-    assert voice.state() == {"used": 412, "total": 40000}
+    assert voice.state() == {"used": 308, "total": 40000}  # messages only, as the trigger counts
     voice.reset()
     assert voice.state() is None
 
@@ -37,17 +37,11 @@ class _Context:
 
 def test_the_gauge_follows_a_summary_that_shortens_the_context() -> None:
     voice = Voice()
-    voice.begin(1_000_000, [])
+    voice.begin(200_000, [])
     voice.bind(_Context([{"role": "user", "content": "z" * 400_000}]))
-    assert voice.state() == {"used": 100_004, "total": 1_000_000}
+    assert voice.state() == {"used": 100_004, "total": 200_000}
     voice.bind(_Context([{"role": "user", "content": "Summary of the voice session so far"}]))
-    assert voice.state() == {"used": 12, "total": 1_000_000}  # the summary replaced the messages
-
-
-def test_the_voice_gauge_falls_back_to_a_200k_floor() -> None:
-    voice = Voice()
-    voice.begin(None, [])
-    assert voice.state() == {"used": 0, "total": 200_000}
+    assert voice.state() == {"used": 12, "total": 200_000}  # the summary replaced the messages
 
 
 def database(path: Path, rows: list[tuple[str, str, str, dict[str, object] | None]]) -> None:

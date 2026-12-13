@@ -128,6 +128,9 @@ li.waiting { outline: 1px solid var(--waiting); }
 .line.you { align-self: flex-end; background: var(--wa-color-brand-fill-quiet, #eef0ff); color: var(--wa-color-brand-on-quiet, #3730a3); border-bottom-right-radius: 4px; }
 .line.agent { align-self: flex-start; background: var(--wa-color-surface-lowered); border-bottom-left-radius: 4px; }
 .line.typed:not(:has(time))::before { content: "⌨ "; opacity: .7; }
+.line.compacted { align-self: stretch; max-width: none; display: flex; align-items: center; gap: 10px; padding: 2px 0; border-radius: 0; color: var(--wa-color-text-quiet); font-size: var(--wa-font-size-2xs, 11px); text-align: center; }
+.line.compacted::before, .line.compacted::after { content: ""; flex: 1; border-top: 1px dashed currentColor; opacity: .6; }
+.line.compacted time { display: inline; margin-right: 6px; }
 .line.typed time::after { content: " · typed"; }
 .log-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .log-head h2 { margin: 0; }
@@ -680,7 +683,6 @@ function address(name) {
 }
 
 /** How much of a context is used: "12k / 40k" with a bar when the total is known, else "60k used". */
-const SUMMARIZED_AT = 200000;  // services.CONTEXT_TOKENS: older voice messages are summarized past this
 function contextGauge({ used, total }) {
   const share = total ? Math.min(used / total, 1) : 0;
   const worn = total && share >= 0.9 ? "full" : total && share >= 0.7 ? "warn" : "";
@@ -700,7 +702,7 @@ function renderVoiceContext(context) {
   chip.hidden = false;
   chip.textContent = `voice ~${short(context.used)} / ${short(context.total)} · ${short(left)} left`;
   chip.className = `context ${context.used / context.total >= 0.9 ? "full" : context.used / context.total >= 0.7 ? "warn" : ""}`.trim();
-  chip.title = `The voice agent's conversation: about ${context.used.toLocaleString()} of ${context.total.toLocaleString()} tokens used (an estimate). Older messages are summarized past ${short(SUMMARIZED_AT)}.`;
+  chip.title = `The voice agent's conversation: about ${context.used.toLocaleString()} of ${context.total.toLocaleString()} tokens used (an estimate). Past ${short(context.total)}, older messages are summarized and the count drops back.`;
 }
 
 async function stopTurn(button, name) {

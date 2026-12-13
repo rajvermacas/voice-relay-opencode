@@ -10,11 +10,13 @@ from pathlib import Path
 from typing import Any
 
 from pipecat.adapters.schemas.function_schema import FunctionSchema
-from pipecat.frames.frames import LLMMessagesAppendFrame
+from pipecat.frames.frames import LLMMessagesAppendFrame, LLMSummarizeContextFrame
 from pipecat.pipeline.worker import PipelineWorker
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import FunctionCallParams, LLMService
+from pipecat.utils.context.llm_context_summarization import LLMContextSummarizationUtil
 
-from . import settings, terminal
+from . import services, settings, terminal
 from .context import Voice
 from .sessions import ABORT, AGENTS, CLAUDE, CLOSE, OPENCODE, TASK, Session, Sessions
 from .settings import CONFIG_DIR
@@ -120,7 +122,19 @@ OPEN_SESSION = FunctionSchema(
     },
     required=["folder"],
 )
-TOOLS = (SEND_TASK, ABORT_TURN, CLOSE_SESSION, OPEN_SESSION)
+COMPACT_CONTEXT = FunctionSchema(
+    name="compact_context",
+    description=(
+        "Compacts your own conversation now: a summary replaces the older messages and the "
+        "newest ones stay, as happens on its own past the context budget. Call it only when the "
+        "operator asks. The summary is written in the background and lands even if the operator "
+        'speaks meanwhile: say "compacting", never "compacted". A short conversation has nothing '
+        "older to summarize yet, and the result says so."
+    ),
+    properties={},
+    required=[],
+)
+TOOLS = (SEND_TASK, ABORT_TURN, CLOSE_SESSION, OPEN_SESSION, COMPACT_CONTEXT)
 
 
 class Bridge:
@@ -145,6 +159,7 @@ class Bridge:
         llm.register_function(ABORT_TURN.name, self._abort)
         llm.register_function(CLOSE_SESSION.name, self._close_session)
         llm.register_function(OPEN_SESSION.name, self._open_session)
+        llm.register_function(COMPACT_CONTEXT.name, self._compact)
 
     def attach(self, worker: PipelineWorker) -> None:
         self._worker = worker
@@ -322,6 +337,18 @@ class Bridge:
         if then:
             session.running = session.restarting = True
             session.send(TASK, QUOTE.format(text=then))
+
+    async def _compact(self, params: FunctionCallParams) -> None:
+        """Asks the assistant aggregator downstream for the summary its size trigger would make,
+        unless every message is still among the newest kept, which would summarize nothing."""
+        older = LLMContextSummarizationUtil.get_messages_to_summarize(
+            params.context, services.KEPT_MESSAGES
+        )
+        if not older.messages:
+            await params.result_callback("nothing to compact yet: every message is still recent")
+            return
+        await params.llm.push_frame(LLMSummarizeContextFrame(), FrameDirection.DOWNSTREAM)
+        await params.result_callback("compacting: a summary replaces the older messages shortly")
 
     async def _close_session(self, params: FunctionCallParams) -> None:
         found = self.sessions.find(str(params.arguments.get("session") or ""))

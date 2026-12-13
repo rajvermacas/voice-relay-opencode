@@ -18,8 +18,6 @@ from .sessions import OPENCODE, Session
 
 CHARS_PER_TOKEN = 4  # the usual rough figure for English and code
 MESSAGE_TOKENS = 4  # the role and framing of a message
-DEFAULT_WINDOW = 200_000  # a floor for current models, when no size is known: never 40k
-SUMMARIZED_AT = 40_000  # services.CONTEXT_TOKENS: the voice context is summarized past this
 SQLITE_MS = 40  # a missing session ends a lookup fast
 OPENCODE_DB = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
 
@@ -30,29 +28,24 @@ def estimate(text: str) -> int:
 
 
 class Voice:
-    """The voice agent's own conversation: its window, the messages its context holds now, and
-    the fixed part the provider counts but that is not a message: the prompt and the tools."""
+    """The voice agent's own conversation: its budget (older messages are summarized past it) and
+    the messages its context holds now."""
 
     def __init__(self) -> None:
-        self.window: int | None = None
+        self.budget: int | None = None
         self._context: Any = None  # the LLMContext, read live so a summary lowers the figure
         self._messages: list[dict[str, object]] = []  # until a context is bound
-        self._overhead = 0
 
     def begin(
         self,
-        window: int | None,
+        budget: int,
         messages: list[dict[str, object]],
-        *,
-        prompt: str = "",
-        tools: int = 0,
     ) -> None:
-        """A voice window connected: its window, its opening memory, and what every request
-        carries besides the messages."""
-        self.window = window or DEFAULT_WINDOW
+        """A voice window connected: its budget and its opening memory. Only messages count, as
+        they do for the summary trigger the budget stands for: the prompt and tools are left out."""
+        self.budget = budget
         self._messages = messages
         self._context = None
-        self._overhead = (estimate(prompt) if prompt else 0) + tools
 
     def bind(self, context: Any) -> None:
         """The live context of the running pipeline: from here the figure follows it, including
@@ -62,15 +55,15 @@ class Voice:
 
     def reset(self) -> None:
         """No voice window is connected: the gauge waits for the next connection."""
-        self.window, self._context, self._messages, self._overhead = None, None, [], 0
+        self.budget, self._context, self._messages = None, None, []
 
     def state(self) -> dict[str, int | None] | None:
         """The gauge: {used, total} while a voice window is connected, else None."""
-        if self.window is None:
+        if self.budget is None:
             return None
         messages = self._live()
-        used = self._overhead + sum(estimate(_text(message.get("content"))) for message in messages)
-        return {"used": min(used, self.window), "total": self.window}
+        used = sum(estimate(_text(message.get("content"))) for message in messages)
+        return {"used": min(used, self.budget), "total": self.budget}
 
     def _live(self) -> list[dict[str, object]]:
         if self._context is None:

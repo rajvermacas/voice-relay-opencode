@@ -3,7 +3,6 @@ the mod, the tray and the settings page."""
 
 from __future__ import annotations
 
-import json
 import sys
 
 from loguru import logger
@@ -12,6 +11,7 @@ from pipecat.frames.frames import LLMMessagesAppendFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext, LLMContextMessage
+from pipecat.processors.aggregators.llm_context_summarizer import SummaryAppliedEvent
 from pipecat.processors.aggregators.llm_response_universal import (
     AssistantTurnStoppedMessage,
     LLMContextAggregatorPair,
@@ -25,8 +25,7 @@ from pipecat.workers.runner import WorkerRunner
 
 from . import desktop, routes, services, settings, web
 from .bridge import DEVELOPER, TOOLS, Bridge
-from .context import estimate
-from .history import History, Line
+from .history import COMPACTED, History, Line
 from .processors import Microphone, MuteGate, Preamble, Typed
 
 IDLE_SECONDS = 3600.0  # a Claude Code turn can run for minutes in silence
@@ -53,6 +52,15 @@ def _messages(lines: list[Line]) -> list[LLMContextMessage]:
     ]
 
 
+def compacted(event: SummaryAppliedEvent) -> str:
+    """The chat board's marker for a summary: the agent no longer holds the older messages."""
+    count = event.summarized_message_count
+    return (
+        f"Compacted here: {count} older message{'' if count == 1 else 's'} summarized, "
+        f"the newest {event.preserved_message_count} kept"
+    )
+
+
 async def bot(runner_args: RunnerArguments) -> None:
     """Runs one voice session with the settings saved now. The runner calls it per client."""
     current = settings.load()
@@ -67,12 +75,7 @@ async def bot(runner_args: RunnerArguments) -> None:
         messages=_messages(recalled), tools=ToolsSchema(standard_tools=list(TOOLS))
     )
     window = await services.window(current.llm)
-    BRIDGE.context.begin(
-        window,
-        _messages(recalled),
-        prompt=current.prompt,
-        tools=estimate(json.dumps([schema.to_default_dict() for schema in TOOLS])),
-    )
+    BRIDGE.context.begin(services.budget(window), _messages(recalled))
     BRIDGE.context.bind(context)
     user, assistant = LLMContextAggregatorPair(
         context,
@@ -126,6 +129,12 @@ async def bot(runner_args: RunnerArguments) -> None:
             greeting["pending"] = False
             return
         HISTORY.add("agent", message.content)
+
+    @assistant.event_handler("on_summary_applied")
+    async def _on_summary_applied(
+        aggregator: object, summarizer: object, event: SummaryAppliedEvent
+    ) -> None:
+        HISTORY.add(COMPACTED, compacted(event))
 
     BRIDGE.attach(worker)
     try:

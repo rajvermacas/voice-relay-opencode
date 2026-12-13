@@ -19,12 +19,13 @@ SHOWN_CONVERSATIONS = 100
 TITLE_CHARS = 80
 QUIET_SECONDS = 30 * 60  # this long without a line, and the next connection starts afresh
 RECALLED_LINES = 60  # the most a reconnect gives back to the voice agent
-WHO = ("you", "agent")
+COMPACTED = "compacted"  # a marker where a summary replaced the agent's older messages
+WHO = ("you", "agent", COMPACTED)
 
 
 class Line(TypedDict):
     at: float  # seconds since the epoch
-    who: str  # "you" or "agent"
+    who: str  # "you", "agent", or COMPACTED for a marker the agent never hears back
     text: str
     typed: bool
     conversation: float  # when its conversation started: the conversation's id
@@ -76,7 +77,7 @@ class History:
                 line for line in lines if line.get("conversation", line["at"]) == self._conversation
             ]
             self._said = len(kept)
-            return kept[-RECALLED_LINES:]
+            return [line for line in kept if line["who"] != COMPACTED][-RECALLED_LINES:]
         self._conversation, self._said = time.time(), 0
         return []
 
@@ -115,7 +116,7 @@ class History:
             conversation["ended"], conversation["lines"] = line["at"], conversation["lines"] + 1
             if not conversation["title"] and line["who"] == "you":
                 conversation["title"] = line["text"][:TITLE_CHARS]
-            if all(word in line["text"].lower() for word in words):
+            if line["who"] != COMPACTED and all(word in line["text"].lower() for word in words):
                 matched.add(key)
         kept = [c for c in found.values() if c["id"] in matched]
         for conversation in kept:
